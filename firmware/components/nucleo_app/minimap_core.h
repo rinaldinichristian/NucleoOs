@@ -1,11 +1,12 @@
-// minimap_core — 2D/3D Wi-Fi & multi-sensor tactical minimap engine (pure C, no ESP-IDF).
+// minimap_core — 2D/3D LiDAR-style Wi-Fi & multi-sensor tactical minimap engine (pure C, no ESP-IDF).
 //
-// Builds a real-time 2D floorplan + 3D point cloud from:
-//  - Directional RF/CSI scanning as the user turns (BMI270 gyroscope heading -> 16 angular sectors)
-//  - Multi-AP attenuation ray-casting across all nearby hotspots
-//  - Promiscuous Wi-Fi/LAN device discovery & movement tracking (moving STAs -> labeled blips + trails)
-//  - Wi-Fi CSI 52-tone L-LTF human presence detection (router + optional Faro ESP-NOW beacon)
-//  - Microphone acoustic fusion & IMU step dead-reckoning
+// Combines:
+//  - 32-sector (11.25 deg) 360-deg room perimeter & wall-distance profile driven by gyroscope + CSI
+//    multipath selectivity + multi-node attenuation (maps walls 2..7.5 m away, not just next to you)
+//  - 24x16 interior wall/obstacle grid updated by opportunistic multi-device ray-casting
+//  - Strict sustained-trend filter so stationary devices never produce false moving targets
+//  - Wi-Fi CSI 52-tone L-LTF human presence detection + Faro ESP-NOW + Microphone acoustic fusion
+//  - Layer visibility filters (ALL / WALL / W+MV / DEV / MOVE) shared by 2D & 3D views
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
@@ -17,53 +18,25 @@ extern "C" {
 #define MM_GRID_W       24      // 24 x 16 cells @ 0.5 m/cell = 12 m x 8 m
 #define MM_GRID_H       16
 #define MM_CELL_M       0.5f
-#define MM_MAX_NODES    24
-#define MM_MAX_TARGETS  8
+#define MM_MAX_NODES    12      // top 12 strongest/closest nodes (clean, no distant clutter)
+#define MM_MAX_TARGETS  6       // verified moving targets (CSI humans + truly moving devices)
 #define MM_TRAIL_LEN    6
-#define MM_MAX_POINTS   256
-#define MM_SECTORS      16      // 22.5 deg directional scan sectors
-#define MM_WALL_THRESH  55      // progressive wall threshold
+#define MM_SECTORS      32      // 11.25 deg angular sectors for dense LiDAR 3D wall contours
+#define MM_WALL_THRESH  55
+#define MM_MIN_RSSI     -76     // ignore weak distant neighbor devices
 
 #define MM_CELL_VISITED     0x01
 #define MM_CELL_MANUAL_WALL 0x02
 
-// Display layer bitmask (filter what is rendered in both 2D & 3D views)
 #define MM_LAY_WALLS        0x01
 #define MM_LAY_DEVICES      0x02
 #define MM_LAY_MOVERS       0x04
 #define MM_LAY_ALL          0x07
 
-typedef enum {
-    MM_MODE_AUTO = 0,
-    MM_MODE_SCAN = 1,
-    MM_MODE_LIVE = 2
-} mm_mode_t;
-
-typedef enum {
-    MM_VIEW_2D = 0,             // head-up videogame tactical radar
-    MM_VIEW_3D = 1              // forward-looking 3D point-cloud view
-} mm_view_t;
-
-typedef enum {
-    MM_NODE_AP = 0,
-    MM_NODE_ROUTER,
-    MM_NODE_STA,
-    MM_NODE_FARO
-} mm_node_kind_t;
-
-typedef enum {
-    MM_TGT_PRESENCE = 0,        // human presence (CSI + Mic)
-    MM_TGT_DEVICE               // moving Wi-Fi / LAN device
-} mm_tgt_kind_t;
-
-typedef enum {
-    MM_PT_FLOOR = 0,
-    MM_PT_WALL,
-    MM_PT_OBSTACLE,
-    MM_PT_AP,
-    MM_PT_DEVICE,
-    MM_PT_PRESENCE
-} mm_pt_kind_t;
+typedef enum { MM_MODE_AUTO = 0, MM_MODE_SCAN = 1, MM_MODE_LIVE = 2 } mm_mode_t;
+typedef enum { MM_VIEW_2D = 0, MM_VIEW_3D = 1 } mm_view_t;
+typedef enum { MM_NODE_AP = 0, MM_NODE_ROUTER, MM_NODE_STA, MM_NODE_FARO } mm_node_kind_t;
+typedef enum { MM_TGT_PRESENCE = 0, MM_TGT_DEVICE } mm_tgt_kind_t;
 
 typedef struct {
     uint8_t free_conf;
@@ -74,12 +47,13 @@ typedef struct {
 
 typedef struct {
     uint8_t  mac[6];
-    char     label[16];
     uint8_t  kind;
     uint8_t  channel;
     int8_t   best_rssi;
     int8_t   last_rssi;
     int8_t   prev_rssi;
+    int8_t   trend_dir;         // -1, 0, +1 sustained RSSI trend direction
+    uint8_t  move_streak;       // consecutive sustained-delta samples required before moving=true
     float    est_x, est_y, est_z;
     float    weight_sum;
     uint16_t samples;
@@ -92,22 +66,13 @@ typedef struct {
     uint8_t  kind;
     uint8_t  intensity;
     uint8_t  trail_n;
-    char     tag[10];           // e.g. "HUMAN", "DEV:A4"
+    char     tag[10];           // "HUMAN", "DEV:A4"
     float    x, y, z;
-    float    vx, vy;
     float    trail_x[MM_TRAIL_LEN];
     float    trail_y[MM_TRAIL_LEN];
     uint32_t last_seen_ms;
     uint8_t  mac[6];
 } mm_target_t;
-
-typedef struct {
-    int16_t x_q;                // x * 16
-    int16_t y_q;                // y * 16
-    int16_t z_q;                // z * 16 (elevation above floor, +Z = UP)
-    uint8_t kind;
-    uint8_t intensity;
-} mm_point_t;
 
 typedef struct {
     uint8_t bssid[6];
@@ -119,21 +84,23 @@ typedef struct {
 typedef struct {
     mm_mode_t   mode;
     mm_view_t   view;
-    uint8_t     layers;         // MM_LAY_* visibility bitmask
-    uint8_t     filter_idx;     // 0=ALL, 1=WALL, 2=W+MV, 3=DEV, 4=MOVE
-    bool        show_legend;    // toggleable on-screen legend/help overlay
+    uint8_t     layers;
+    uint8_t     filter_idx;
+    bool        show_legend;
     float       pos_x, pos_y;
     int         cur_x, cur_y;
-    float       heading;        // radians (0 = East +X, -PI/2 = North -Y); updated live by gyro!
-    float       cam_pitch;      // 3D downward look pitch (radians, 0.15..0.95; default 0.35 = eye-level forward)
+    float       heading;        // radians (0 = +X, -PI/2 = -Y); driven live by BMI270 gyro
+    float       cam_pitch;      // 3D vertical look pitch (radians)
     mm_cell_t   grid[MM_GRID_H][MM_GRID_W];
     mm_node_t   nodes[MM_MAX_NODES];
     int         n_nodes;
     int         router_idx;
     mm_target_t targets[MM_MAX_TARGETS];
-    mm_point_t  points[MM_MAX_POINTS];
-    int         n_points;
-    float       base_spread;                 // adaptive room baseline spread
+    // 32-sector 360-deg room wall contour (cells from scan origin, 4..15 cells = 2..7.5 m)
+    float       sec_dist[MM_SECTORS];
+    uint8_t     sec_conf[MM_SECTORS];   // 0 = unscanned, 1..255 = confidence
+    float       sec_ox, sec_oy;         // anchor origin of the sector ring
+    float       base_spread;
     uint32_t    scan_count;
     uint32_t    pkt_count;
     float       faro_x, faro_y;
@@ -155,26 +122,21 @@ void mm_toggle_view(mm_state_t *m);
 void mm_cycle_filter(mm_state_t *m);
 const char *mm_filter_name(const mm_state_t *m);
 
-bool mm_move(mm_state_t *m, int dx, int dy);
 bool mm_imu_step(mm_state_t *m, float stride_m);
 void mm_steer(mm_state_t *m, float delta_rad);
 void mm_toggle_wall(mm_state_t *m, int x, int y);
 
 void mm_feed_scan(mm_state_t *m, const mm_scan_obs_t *obs, int count,
                   const uint8_t *router_bssid, uint32_t now_ms);
-
 void mm_feed_radio_node(mm_state_t *m, const uint8_t mac[6], mm_node_kind_t kind,
                         int8_t rssi, uint8_t channel, uint32_t now_ms);
-
 void mm_feed_csi_spread(mm_state_t *m, const uint8_t mac[6], float spread, int8_t rssi, uint32_t now_ms);
-
 void mm_step(mm_state_t *m, const pd_state_t *router_pd, const pd_state_t *faro_pd,
              uint8_t mic_level, bool imu_moving, uint32_t now_ms);
 
-void mm_rebuild_cloud(mm_state_t *m);
-
 bool mm_cell_is_wall(const mm_cell_t *c);
 int  mm_wall_count(const mm_state_t *m);
+int  mm_sector_count(const mm_state_t *m);
 int  mm_active_targets(const mm_state_t *m);
 
 int  mm_serialize(const mm_state_t *m, uint8_t *buf, int cap);

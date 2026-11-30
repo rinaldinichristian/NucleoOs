@@ -439,6 +439,24 @@ static void toggle_view(void)
 
 static void on_tab(void) { cycle_mode(); }
 
+// Intercept NK_LEFT so the left arrow steers left instead of closing the app!
+static bool on_back(int key)
+{
+    if (!s_mm) return false;
+    if (key == NK_LEFT) {
+        mm_steer(s_mm, -0.22f);
+        nucleo_app_request_draw();
+        return true;
+    }
+    if (s_mm->show_legend) {
+        s_mm->show_legend = false;
+        set_hint();
+        nucleo_app_request_draw();
+        return true;
+    }
+    return false;
+}
+
 static void on_key(int key, char ch)
 {
     if (!s_mm) return;
@@ -470,8 +488,7 @@ static void on_key(int key, char ch)
     }
     if (key == NK_CHAR && (ch == 'x' || ch == 'X')) { mm_toggle_wall(s_mm, s_mm->cur_x, s_mm->cur_y); nucleo_app_request_draw(); return; }
 
-    // Arrows: Left/Right turn heading (works on both Cardputer original & ADV!), Up/Down step forward/back or pitch in 3D
-    if (key == NK_LEFT  || (key == NK_CHAR && (ch == 'j' || ch == 'J'))) mm_steer(s_mm, -0.22f);
+    if (key == NK_CHAR && (ch == 'j' || ch == 'J')) mm_steer(s_mm, -0.22f);
     else if (key == NK_RIGHT || (key == NK_CHAR && (ch == 'l' || ch == 'L'))) mm_steer(s_mm, +0.22f);
     else if (key == NK_UP    || (key == NK_CHAR && (ch == 'i' || ch == 'I'))) {
         if (mm_imu_step(s_mm, 0.5f) && s_mm->mode != MM_MODE_LIVE) scan_start(now);
@@ -517,6 +534,7 @@ static void on_enter(void)
 
     set_hint();
     nucleo_app_set_tab_handler(on_tab);
+    nucleo_app_set_back_handler(on_back);
     nucleo_app_set_keep_awake(true);
     nucleo_app_set_poll_handler(poll);
     nucleo_app_request_draw();

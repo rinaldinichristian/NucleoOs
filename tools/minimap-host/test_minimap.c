@@ -84,6 +84,17 @@ int main(void)
     CHECK(mm.view == MM_VIEW_3D, "toggle_view switches 2D -> 3D");
     mm_toggle_view(&mm);
     CHECK(mm.view == MM_VIEW_2D, "toggle_view switches 3D -> 2D");
+    CHECK(mm.layers == MM_LAY_ALL, "default filter shows ALL layers");
+    mm_cycle_filter(&mm);
+    CHECK(mm.layers == MM_LAY_WALLS && !strcmp(mm_filter_name(&mm), "WALL"), "filter preset 1 = WALL only");
+    mm_cycle_filter(&mm);
+    CHECK(mm.layers == (MM_LAY_WALLS | MM_LAY_MOVERS) && !strcmp(mm_filter_name(&mm), "W+MV"), "filter preset 2 = W+MV");
+    mm_cycle_filter(&mm);
+    CHECK(mm.layers == MM_LAY_DEVICES && !strcmp(mm_filter_name(&mm), "DEV"), "filter preset 3 = DEV only");
+    mm_cycle_filter(&mm);
+    CHECK(mm.layers == MM_LAY_MOVERS && !strcmp(mm_filter_name(&mm), "MOVE"), "filter preset 4 = MOVE only");
+    mm_cycle_filter(&mm);
+    CHECK(mm.layers == MM_LAY_ALL, "filter wraps back to ALL");
 
     // 2. IMU step dead-reckoning
     int prev_y = mm.cur_y;
@@ -140,6 +151,24 @@ int main(void)
     mm_feed_radio_node(&mm, phone_mac, MM_NODE_STA, -48, 6, now + 650);
     CHECK(mm.n_nodes == 4, "overheard LAN/Wi-Fi client added to node table");
     CHECK(mm_active_targets(&mm) >= 1, "moving Wi-Fi client promoted to tracked moving target");
+
+    // 5b. Opportunistic wall tomography from FIXED LAN/Wi-Fi devices (e.g. TV + Speaker, zero AP scans!)
+    mm_state_t dev_mm;
+    mm_init(&dev_mm);
+    const uint8_t tv_mac[6]  = { 0x10, 0x22, 0x33, 0x44, 0x55, 0x01 };
+    const uint8_t spk_mac[6] = { 0x10, 0x22, 0x33, 0x44, 0x55, 0x02 };
+    // First seen strong in same room (establishes best_rssi & anchor)
+    mm_feed_radio_node(&dev_mm, tv_mac,  MM_NODE_STA, -46, 6, 1000);
+    mm_feed_radio_node(&dev_mm, spk_mac, MM_NODE_STA, -48, 6, 1000);
+    // User walks into adjacent room (imu_moving = true so fixed devices aren't misread as moving targets)
+    dev_mm.imu_moving = 1;
+    dev_mm.cur_x = 18; dev_mm.cur_y = 8; dev_mm.pos_x = 18.0f; dev_mm.pos_y = 8.0f;
+    // Both fixed devices now experience synchronized wall attenuation (~-68 dBm)
+    for (int k = 0; k < 6; k++) {
+        mm_feed_radio_node(&dev_mm, tv_mac,  MM_NODE_STA, -70, 6, 1500 + (uint32_t)k * 100);
+        mm_feed_radio_node(&dev_mm, spk_mac, MM_NODE_STA, -72, 6, 1500 + (uint32_t)k * 100);
+    }
+    CHECK(mm_wall_count(&dev_mm) >= 1, "fixed LAN/Wi-Fi devices trace walls via synchronized attenuation");
 
     // 6. Binary save/load round-trip (NMAP v2)
     uint8_t blob[2560];

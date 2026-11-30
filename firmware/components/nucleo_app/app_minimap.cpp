@@ -301,9 +301,9 @@ static void map_load(void)
 static void set_hint(void)
 {
     if (!s_mm) return;
-    nucleo_app_set_hint(s_mm->show_legend ? "H:close legend  ESC:exit"
-                      : s_mm->view == MM_VIEW_3D ? "V:2D  H:legend  M:mode  Gyro:turn"
-                      : "V:3D  H:legend  M:mode  Arrows:move");
+    nucleo_app_set_hint(s_mm->show_legend ? "H:close  ESC:exit"
+                      : s_mm->view == MM_VIEW_3D ? "V:2D F:filter H:leg M:mode"
+                      : "V:3D F:filter H:leg M:mode");
 }
 
 static void apply_mode_radio(int64_t now)
@@ -455,6 +455,12 @@ static void on_key(int key, char ch)
         else toggle_view();
         set_hint(); nucleo_app_request_draw(); return;
     }
+    if (key == NK_CHAR && (ch == 'f' || ch == 'F')) {
+        mm_cycle_filter(s_mm);
+        nucleo_audio_tone(1800, 30, 40);
+        nucleo_app_request_draw();
+        return;
+    }
     if (key == NK_CHAR && (ch == 'm' || ch == 'M')) { cycle_mode(); return; }
     if (key == NK_CHAR && (ch == 's' || ch == 'S')) { map_save(); nucleo_app_request_draw(); return; }
     if (key == NK_CHAR && (ch == 'r' || ch == 'R')) { mm_reset_map(s_mm); nucleo_audio_tone(900, 60, 45); nucleo_app_request_draw(); return; }
@@ -559,7 +565,7 @@ static void on_draw_large(void)
     nucleo_touch_add(0, 0, 50, 32, NK_BACK, 0);
     nucleo_touch_add(MM_LG_VIEW_X, MM_LG_VIEW_Y, MM_LG_VIEW_W, MM_LG_VIEW_H, NK_CHAR, 'v');
     nucleo_touch_add(MM_LG_MODE_X, MM_LG_MODE_Y, MM_LG_MODE_W, MM_LG_MODE_H, NK_CHAR, 'm');
-    static const char bk[4] = { 'v', 'm', 'h', 'r' };
+    static const char bk[4] = { 'v', 'f', 'h', 'r' };
     for (int i = 0; i < 4; i++) nucleo_touch_add(MM_LG_BTN_X(i), MM_LG_BTN_Y, MM_LG_BTN_W, MM_LG_BTN_H, NK_CHAR, bk[i]);
     nucleo_touch_commit();
 }

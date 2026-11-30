@@ -27,6 +27,12 @@ extern "C" {
 #define MM_CELL_VISITED     0x01
 #define MM_CELL_MANUAL_WALL 0x02
 
+// Display layer bitmask (filter what is rendered in both 2D & 3D views)
+#define MM_LAY_WALLS        0x01
+#define MM_LAY_DEVICES      0x02
+#define MM_LAY_MOVERS       0x04
+#define MM_LAY_ALL          0x07
+
 typedef enum {
     MM_MODE_AUTO = 0,
     MM_MODE_SCAN = 1,
@@ -113,6 +119,8 @@ typedef struct {
 typedef struct {
     mm_mode_t   mode;
     mm_view_t   view;
+    uint8_t     layers;         // MM_LAY_* visibility bitmask
+    uint8_t     filter_idx;     // 0=ALL, 1=WALL, 2=W+MV, 3=DEV, 4=MOVE
     bool        show_legend;    // toggleable on-screen legend/help overlay
     float       pos_x, pos_y;
     int         cur_x, cur_y;
@@ -125,8 +133,6 @@ typedef struct {
     mm_target_t targets[MM_MAX_TARGETS];
     mm_point_t  points[MM_MAX_POINTS];
     int         n_points;
-    float       sector_spread[MM_SECTORS];   // directional CSI multipath spread per 22.5 deg sector
-    uint8_t     sector_hits[MM_SECTORS];
     float       base_spread;                 // adaptive room baseline spread
     uint32_t    scan_count;
     uint32_t    pkt_count;
@@ -146,6 +152,8 @@ void mm_set_mode(mm_state_t *m, mm_mode_t mode);
 void mm_cycle_mode(mm_state_t *m);
 void mm_set_view(mm_state_t *m, mm_view_t view);
 void mm_toggle_view(mm_state_t *m);
+void mm_cycle_filter(mm_state_t *m);
+const char *mm_filter_name(const mm_state_t *m);
 
 bool mm_move(mm_state_t *m, int dx, int dy);
 bool mm_imu_step(mm_state_t *m, float stride_m);

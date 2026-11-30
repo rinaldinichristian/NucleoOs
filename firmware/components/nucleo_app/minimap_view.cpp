@@ -115,17 +115,21 @@ static void draw_map_2d(LovyanGFX &g, int ox, int oy, int mw, int mh, const mm_v
     g.drawLine(cx, cy, cx + cone_l / 2, cy - cone_l, MM_FOV);
 
     // 2. Rotated occupancy cells (open floor, obstacles, walls, live presence heat)
+    bool show_w = (mm->layers & MM_LAY_WALLS) != 0;
+    bool show_d = (mm->layers & MM_LAY_DEVICES) != 0;
+    bool show_m = (mm->layers & MM_LAY_MOVERS) != 0;
     for (int y = 0; y < MM_GRID_H; y++) {
         for (int x = 0; x < MM_GRID_W; x++) {
             const mm_cell_t *c = &mm->grid[y][x];
             uint16_t col = MM_BG;
-            if (c->flags & MM_CELL_MANUAL_WALL) col = MM_MWALL;
-            else if (mm_cell_is_wall(c)) col = mix565(MM_OBS, MM_WALL, (float)(c->wall_conf - MM_WALL_THRESH) / 140.0f + 0.45f);
-            else if (c->wall_conf >= 30 && !(c->flags & MM_CELL_VISITED)) col = MM_OBS;
-            else if (c->flags & MM_CELL_VISITED) col = MM_VISIT;
-            else if (c->free_conf >= 40) col = MM_FREE;
-
-            if (mm->mode != MM_MODE_SCAN && c->heat > 22) {
+            if (show_w) {
+                if (c->flags & MM_CELL_MANUAL_WALL) col = MM_MWALL;
+                else if (mm_cell_is_wall(c)) col = mix565(MM_OBS, MM_WALL, (float)(c->wall_conf - MM_WALL_THRESH) / 140.0f + 0.45f);
+                else if (c->wall_conf >= 30 && !(c->flags & MM_CELL_VISITED)) col = MM_OBS;
+                else if (c->flags & MM_CELL_VISITED) col = MM_VISIT;
+                else if (c->free_conf >= 40) col = MM_FREE;
+            }
+            if (show_m && mm->mode != MM_MODE_SCAN && c->heat > 22) {
                 float h = (float)c->heat / 255.0f;
                 col = h > 0.55f ? mix565(MM_WARM, MM_HOT, (h - 0.55f) / 0.45f) : mix565(col, MM_WARM, h / 0.55f);
             }
@@ -137,14 +141,14 @@ static void draw_map_2d(LovyanGFX &g, int ox, int oy, int mw, int mh, const mm_v
     }
 
     // 3. Acoustic sonar ripple
-    if (m.mic_ok && mm->mic_level >= 28) {
+    if (show_m && m.mic_ok && mm->mic_level >= 28) {
         int rad = 6 + (int)(((m.now_ms / 80) % 14) * 2);
         g.drawCircle(cx, cy, rad, MM_WALL);
     }
 
     // 4. Radio nodes (router, APs, LAN/Wi-Fi STAs, Faro)
     static const uint16_t ncol[4] = { MM_ROUTER, MM_ROUTER, MM_STA, MM_FARO };
-    for (int i = 0; i < mm->n_nodes; i++) {
+    if (show_d) for (int i = 0; i < mm->n_nodes; i++) {
         const mm_node_t *nd = &mm->nodes[i];
         int sx, sy;
         world_to_2d(mm, nd->est_x, nd->est_y, cx, cy, scale, &sx, &sy);
@@ -158,7 +162,7 @@ static void draw_map_2d(LovyanGFX &g, int ox, int oy, int mw, int mh, const mm_v
     int pulse = (int)((m.now_ms / 180) % 3);
     g.setTextDatum(textdatum_t::bottom_center);
     g.setFont(&fonts::Font0);
-    for (int i = 0; i < MM_MAX_TARGETS; i++) {
+    if (show_m) for (int i = 0; i < MM_MAX_TARGETS; i++) {
         const mm_target_t *t = &mm->targets[i];
         if (!t->active) continue;
         uint16_t bcol = (t->kind == MM_TGT_PRESENCE) ? MM_HOT : MM_WARM;
@@ -256,13 +260,15 @@ static void draw_map_3d(LovyanGFX &g, int ox, int oy, int mw, int mh, const mm_v
         line3d(g, cam, mm->pos_x + ch - r * sh, mm->pos_y + sh + r * ch, 0,
                        mm->pos_x + 10.0f * ch - r * sh, mm->pos_y + 10.0f * sh + r * ch, 0, MM_GRID);
 
-    // 3. Render 3D point cloud (floor -> walls/obstacles -> APs/devices/presence)
+    // 3. Render 3D point cloud (filtered by mm->layers)
     static const uint16_t kcol[6] = { MM_VISIT, MM_WALL, MM_OBS, MM_ROUTER, MM_STA, MM_HOT };
+    static const uint8_t  klay[6] = { MM_LAY_WALLS, MM_LAY_WALLS, MM_LAY_WALLS, MM_LAY_DEVICES, MM_LAY_DEVICES, MM_LAY_MOVERS };
     int pulse = (int)((m.now_ms / 180) % 3);
 
     for (int pass = 0; pass < 3; pass++) {
         for (int i = 0; i < mm->n_points; i++) {
             const mm_point_t *pt = &mm->points[i];
+            if (pt->kind < 6 && !(mm->layers & klay[pt->kind])) continue;
             int bucket = (pt->kind == MM_PT_FLOOR) ? 0
                        : (pt->kind == MM_PT_WALL || pt->kind == MM_PT_OBSTACLE) ? 1 : 2;
             if (bucket != pass) continue;
@@ -297,7 +303,7 @@ static void draw_map_3d(LovyanGFX &g, int ox, int oy, int mw, int mh, const mm_v
     // 4. 3D moving target labels & floor trails
     g.setTextDatum(textdatum_t::bottom_center);
     g.setFont(&fonts::Font0);
-    for (int i = 0; i < MM_MAX_TARGETS; i++) {
+    if (mm->layers & MM_LAY_MOVERS) for (int i = 0; i < MM_MAX_TARGETS; i++) {
         const mm_target_t *t = &mm->targets[i];
         if (!t->active) continue;
         uint16_t bcol = (t->kind == MM_TGT_PRESENCE) ? MM_HOT : MM_WARM;
@@ -342,8 +348,24 @@ static void draw_legend_overlay(LovyanGFX &g, int x, int y, int w, int h)
         draw_txt(g, x + 16, ry, lbl[i], 0xDEFB, MM_PANEL);
         ry += 11;
     }
-    draw_txt(g, x + 6, ry + 2, "V:2D/3D M:Mode Gyro:Turn", C_YELLOW, MM_PANEL);
-    draw_txt(g, x + 6, ry + 12, "Arr:Move X:Wall S:Save", 0x9CF3, MM_PANEL);
+    draw_txt(g, x + 6, ry + 2, "V:2D/3D F:Filter M:Mode", C_YELLOW, MM_PANEL);
+    draw_txt(g, x + 6, ry + 12, "Gyro:Turn X:Wall S:Save", 0x9CF3, MM_PANEL);
+}
+
+static void draw_legend_rows(LovyanGFX &g, int x, int y, int step, const mm_view_model_t &m)
+{
+    static const uint16_t lcol[4] = { MM_WALL, MM_ROUTER, MM_STA, MM_HOT };
+    static const uint8_t  lbit[4] = { MM_LAY_WALLS, MM_LAY_DEVICES, MM_LAY_ALL, MM_LAY_MOVERS };
+    static const char *const lfmt[4] = { "Wall:%d", "Node:%d", "Pts:%d", "Move:%d" };
+    int cnts[4] = { mm_wall_count(m.mm), m.mm->n_nodes, m.mm->n_points, mm_active_targets(m.mm) };
+    char buf[18];
+    for (int i = 0; i < 4; i++) {
+        bool on = (m.mm->layers & lbit[i]) != 0;
+        g.fillRect(x, y + 1, 5, 5, on ? lcol[i] : MM_RIM);
+        snprintf(buf, sizeof buf, lfmt[i], cnts[i]);
+        draw_txt(g, x + 8, y, buf, on ? 0xDEFB : 0x528A, MM_PANEL);
+        y += step;
+    }
 }
 
 // ── Compact 240x135 View (Cardputer screen) ───────────────────────────────────
@@ -400,18 +422,10 @@ void mm_draw_compact(LovyanGFX &g, int top, int h, const mm_view_model_t &m)
     if (fl > 0) g.fillRect(rx + 3, y + 1, fl, 4, is_live_present(m) ? MM_HOT : C_GREEN);
     y += 10;
 
-    // Always-visible color micro-legend with live counts!
-    static const uint16_t lcol[4] = { MM_WALL, MM_ROUTER, MM_STA, MM_HOT };
-    int cnts[4] = { mm_wall_count(m.mm), m.mm->n_nodes, m.mm->n_points, mm_active_targets(m.mm) };
-    const char *lfmt[4] = { "Wall:%d", "Node:%d", "Pts:%d", "Move:%d" };
-    for (int i = 0; i < 4; i++) {
-        g.fillRect(rx + 2, y + 1, 5, 5, lcol[i]);
-        snprintf(buf, sizeof buf, lfmt[i], cnts[i]);
-        draw_txt(g, rx + 10, y, buf, 0xDEFB, MM_PANEL);
-        y += 10;
-    }
+    draw_legend_rows(g, rx + 2, y, 10, m);
 
-    draw_txt(g, rx + 2, top + h - 9, "V:3D H:Leg", 0x7BEF, MM_PANEL);
+    snprintf(buf, sizeof buf, "F:%s H:Leg", mm_filter_name(m.mm));
+    draw_txt(g, rx + 2, top + h - 9, buf, 0x9CF3, MM_PANEL);
 }
 
 void mm_draw_guide(LovyanGFX &g, int top, int h, const mm_view_model_t &m)
@@ -452,21 +466,14 @@ void mm_draw_large(LovyanGFX &g, int oy, const mm_view_model_t &m)
     g.setFont(&fonts::Font0);
     char buf[20];
     int ty = ry + 6;
-    snprintf(buf, sizeof buf, "HDG %03d %s", heading_deg(m.mm->heading), m.gyro_ok ? "GYRO" : "");
-    draw_txt(g, rx + 5, ty, buf, C_GREEN, MM_PANEL); ty += 12;
+    snprintf(buf, sizeof buf, "HDG %03d%c", heading_deg(m.mm->heading), m.gyro_ok ? 'G' : ' ');
+    draw_txt(g, rx + 5, ty, buf, C_GREEN, MM_PANEL);
+    draw_legend_rows(g, rx + 5, ty + 14, 13, m);
+    snprintf(buf, sizeof buf, "CSI:%d", m.csi_rate);
+    draw_txt(g, rx + 5, ty + 68, buf, 0x9CF3, MM_PANEL);
 
-    static const uint16_t lcol[5] = { MM_WALL, MM_ROUTER, MM_STA, MM_HOT, MM_WARM };
-    const char *llbl[5] = { "Walls", "Nodes", "3D Pts", "Movers", "CSI/s" };
-    int lval[5] = { mm_wall_count(m.mm), m.mm->n_nodes, m.mm->n_points, mm_active_targets(m.mm), m.csi_rate };
-    for (int i = 0; i < 5; i++) {
-        g.fillRect(rx + 5, ty + 1, 5, 5, lcol[i]);
-        snprintf(buf, sizeof buf, "%s:%d", llbl[i], lval[i]);
-        draw_txt(g, rx + 13, ty, buf, 0xDEFB, MM_PANEL);
-        ty += 12;
-    }
-
-    const char *blbl[4] = { m.mm->view == MM_VIEW_3D ? "-> 2D" : "-> 3D", mode_short(m.mm->mode), "LEGEND", "RESET" };
-    uint16_t bacc[4] = { MM_3D_C, mode_col(m.mm->mode), MM_WALL, C_YELLOW };
+    const char *blbl[4] = { m.mm->view == MM_VIEW_3D ? "-> 2D" : "-> 3D", mm_filter_name(m.mm), "LEGEND", "RESET" };
+    uint16_t bacc[4] = { MM_3D_C, MM_WALL, MM_ROUTER, C_YELLOW };
     for (int i = 0; i < 4; i++) {
         int bx = MM_LG_BTN_X(i), by = MM_LG_BTN_Y - oy;
         g.fillRoundRect(bx, by, MM_LG_BTN_W, MM_LG_BTN_H, 5, MM_PANEL);

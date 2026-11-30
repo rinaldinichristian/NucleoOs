@@ -46,12 +46,16 @@ void mm_reset_map(mm_state_t *m)
 {
     mm_mode_t km = m->mode;
     mm_view_t kv = m->view;
+    uint8_t kf = m->filter_idx;
+    uint8_t klays = m->layers ? m->layers : MM_LAY_ALL;
     float kp = m->cam_pitch;
     bool kl = m->show_legend;
 
     memset(m, 0, sizeof *m);
     m->mode = km;
     m->view = kv;
+    m->filter_idx = kf;
+    m->layers = klays;
     m->cam_pitch = kp;
     m->show_legend = kl;
     m->router_idx = -1;
@@ -93,6 +97,22 @@ void mm_set_view(mm_state_t *m, mm_view_t view)
 }
 
 void mm_toggle_view(mm_state_t *m) { mm_set_view(m, m->view == MM_VIEW_2D ? MM_VIEW_3D : MM_VIEW_2D); }
+
+static const uint8_t s_fmask[5] = {
+    MM_LAY_ALL, MM_LAY_WALLS, MM_LAY_WALLS | MM_LAY_MOVERS, MM_LAY_DEVICES, MM_LAY_MOVERS
+};
+static const char *const s_fname[5] = { "ALL", "WALL", "W+MV", "DEV", "MOVE" };
+
+void mm_cycle_filter(mm_state_t *m)
+{
+    m->filter_idx = (uint8_t)((m->filter_idx + 1) % 5);
+    m->layers = s_fmask[m->filter_idx];
+}
+
+const char *mm_filter_name(const mm_state_t *m)
+{
+    return s_fname[m && m->filter_idx < 5 ? m->filter_idx : 0];
+}
 
 static void mark_visited(mm_state_t *m, int x, int y)
 {
@@ -267,13 +287,7 @@ static void cast_forward_beam(mm_state_t *m, float angle, float wall_dist_cells,
 static void target_push(mm_target_t *t, float nx, float ny, float nz, uint8_t intensity, uint32_t now_ms)
 {
     if (t->active) {
-        float dt = (now_ms > t->last_seen_ms) ? (float)(now_ms - t->last_seen_ms) / 1000.0f : 0.1f;
-        if (dt > 0.05f && dt < 5.0f) {
-            t->vx = t->vx * 0.6f + ((nx - t->x) / dt) * 0.4f;
-            t->vy = t->vy * 0.6f + ((ny - t->y) / dt) * 0.4f;
-        }
-        float moved = fabsf(nx - t->x) + fabsf(ny - t->y);
-        if (moved >= 0.25f || t->trail_n == 0) {
+        if (fabsf(nx - t->x) + fabsf(ny - t->y) >= 0.25f || t->trail_n == 0) {
             int k = t->trail_n < MM_TRAIL_LEN ? t->trail_n : MM_TRAIL_LEN - 1;
             for (int i = k; i > 0; i--) {
                 t->trail_x[i] = t->trail_x[i - 1];
@@ -285,7 +299,6 @@ static void target_push(mm_target_t *t, float nx, float ny, float nz, uint8_t in
         }
     } else {
         t->trail_n = 0;
-        t->vx = t->vy = 0;
     }
     t->active = true;
     t->x = clampf(nx, 0.0f, (float)(MM_GRID_W - 1));
@@ -319,6 +332,31 @@ static void upsert_device_target(mm_state_t *m, const mm_node_t *nd, uint32_t no
     target_push(t, nd->est_x, nd->est_y, nd->est_z, inten, now_ms);
 }
 
+// Shared opportunistic wall tomography helper for ALL stationary nodes (APs, routers, Faro, LAN/Wi-Fi devices).
+static void eval_node_wall(mm_state_t *m, int idx, int8_t rssi, uint32_t now_ms)
+{
+    const mm_node_t *nd = &m->nodes[idx];
+    if (nd->moving) return;
+    float rx = m->pos_x - nd->est_x, ry = m->pos_y - nd->est_y;
+    float dist_cells = sqrtf(rx * rx + ry * ry);
+    if (dist_cells < 1.8f) return;
+    float drop = (float)(nd->best_rssi - rssi);
+    float exp_loss = dist_cells * 1.6f;   // ~3.2 dB/m indoor free-space slope (fast, no log10f)
+    float excess = drop - exp_loss;
+    if (drop >= 7.0f) {
+        int sync = 0;
+        for (int i = 0; i < m->n_nodes; i++) {
+            if (i != idx && !m->nodes[i].moving && (now_ms - m->nodes[i].last_seen_ms) < 2500 &&
+                (m->nodes[i].best_rssi - m->nodes[i].last_rssi) >= 7) sync++;
+        }
+        if (sync >= 1) excess += 4.0f;
+    }
+    if (excess >= 6.5f || drop >= 11.0f)
+        cast_ray(m, (int)(nd->est_x + 0.5f), (int)(nd->est_y + 0.5f), m->cur_x, m->cur_y, excess >= 6.5f ? excess : 8.5f);
+    else if (drop <= 3.0f)
+        cast_ray(m, (int)(nd->est_x + 0.5f), (int)(nd->est_y + 0.5f), m->cur_x, m->cur_y, 2.0f);
+}
+
 void mm_feed_scan(mm_state_t *m, const mm_scan_obs_t *obs, int count,
                   const uint8_t *router_bssid, uint32_t now_ms)
 {
@@ -329,8 +367,7 @@ void mm_feed_scan(mm_state_t *m, const mm_scan_obs_t *obs, int count,
     for (int i = 0; i < count; i++) {
         const mm_scan_obs_t *o = &obs[i];
         bool is_router = router_bssid && !memcmp(o->bssid, router_bssid, 6);
-        mm_node_kind_t k = is_router ? MM_NODE_ROUTER : MM_NODE_AP;
-        int idx = find_or_add_node(m, o->bssid, k, o->ssid, o->rssi, o->channel, now_ms);
+        int idx = find_or_add_node(m, o->bssid, is_router ? MM_NODE_ROUTER : MM_NODE_AP, o->ssid, o->rssi, o->channel, now_ms);
         if (idx < 0) continue;
 
         mm_node_t *nd = &m->nodes[idx];
@@ -341,26 +378,15 @@ void mm_feed_scan(mm_state_t *m, const mm_scan_obs_t *obs, int count,
         nd->channel = o->channel;
         nd->samples++;
 
-        // Only pull AP anchor strongly toward user when signal is very strong (> -52 dBm)
         if (o->rssi >= -52) {
-            float w = powf(10.0f, ((float)o->rssi + 85.0f) / 14.0f);
-            nd->est_x = clampf((nd->est_x * nd->weight_sum + m->pos_x * w) / (nd->weight_sum + w),
-                               0.5f, (float)(MM_GRID_W - 1.5f));
-            nd->est_y = clampf((nd->est_y * nd->weight_sum + m->pos_y * w) / (nd->weight_sum + w),
-                               0.5f, (float)(MM_GRID_H - 1.5f));
+            float w = (float)(o->rssi + 90);
+            if (w < 1.0f) w = 1.0f;
+            w = w * w * 0.01f;
+            nd->est_x = clampf((nd->est_x * nd->weight_sum + m->pos_x * w) / (nd->weight_sum + w), 0.5f, (float)(MM_GRID_W - 1.5f));
+            nd->est_y = clampf((nd->est_y * nd->weight_sum + m->pos_y * w) / (nd->weight_sum + w), 0.5f, (float)(MM_GRID_H - 1.5f));
             nd->weight_sum += w;
         }
-
-        // Cast attenuation ray from AP anchor to current scanner position immediately!
-        float rx = m->pos_x - nd->est_x, ry = m->pos_y - nd->est_y;
-        float dist_cells = sqrtf(rx * rx + ry * ry);
-        if (dist_cells >= 2.0f) {
-            float dist_m = dist_cells * MM_CELL_M;
-            float ref_rssi = nd->best_rssi > -38 ? (float)nd->best_rssi : -38.0f;
-            float expected = ref_rssi - 20.0f * log10f(dist_m / 0.5f);
-            float excess_db = expected - (float)o->rssi;
-            cast_ray(m, (int)(nd->est_x + 0.5f), (int)(nd->est_y + 0.5f), m->cur_x, m->cur_y, excess_db);
-        }
+        eval_node_wall(m, idx, o->rssi, now_ms);
     }
     mm_rebuild_cloud(m);
 }
@@ -384,10 +410,8 @@ void mm_feed_radio_node(mm_state_t *m, const uint8_t mac[6], mm_node_kind_t kind
 
     float ang = atan2f(nd->est_y - m->pos_y, nd->est_x - m->pos_x);
     float target_d = clampf(pd_distance_m(smoothed) / MM_CELL_M, 1.5f, 9.5f);
-    float nx = clampf(m->pos_x + cosf(ang) * target_d, 0.5f, (float)(MM_GRID_W - 1.5f));
-    float ny = clampf(m->pos_y + sinf(ang) * target_d, 0.5f, (float)(MM_GRID_H - 1.5f));
-    nd->est_x = nd->est_x * 0.8f + nx * 0.2f;
-    nd->est_y = nd->est_y * 0.8f + ny * 0.2f;
+    nd->est_x = nd->est_x * 0.8f + clampf(m->pos_x + cosf(ang) * target_d, 0.5f, (float)(MM_GRID_W - 1.5f)) * 0.2f;
+    nd->est_y = nd->est_y * 0.8f + clampf(m->pos_y + sinf(ang) * target_d, 0.5f, (float)(MM_GRID_H - 1.5f)) * 0.2f;
 
     int delta = abs((int)rssi - (int)prev);
     if (kind == MM_NODE_STA && !m->imu_moving && nd->samples >= 3 && delta >= 4) {
@@ -396,38 +420,26 @@ void mm_feed_radio_node(mm_state_t *m, const uint8_t mac[6], mm_node_kind_t kind
     } else if (delta <= 1) {
         nd->moving = false;
     }
+
+    if (nd->samples >= 3) eval_node_wall(m, idx, (int8_t)smoothed, now_ms);
 }
 
 void mm_feed_csi_spread(mm_state_t *m, const uint8_t mac[6], float spread, int8_t rssi, uint32_t now_ms)
 {
     if (!m || spread <= 0.01f) return;
-    (void)now_ms;
+    (void)mac; (void)now_ms;
 
-    // 1. Update adaptive room baseline spread
+    // Adaptive room baseline spread + directional forward beam along gyro heading
     m->base_spread = m->base_spread * 0.96f + spread * 0.04f;
-
-    // 2. Directional gyro-heading radar sweep: map current facing sector (0..MM_SECTORS-1)
-    float norm_a = (m->heading + MM_PI) / (2.0f * MM_PI);
-    int sec = (int)(norm_a * (float)MM_SECTORS) & (MM_SECTORS - 1);
-    if (m->sector_hits[sec] == 0) m->sector_spread[sec] = spread;
-    else m->sector_spread[sec] = m->sector_spread[sec] * 0.75f + spread * 0.25f;
-    if (m->sector_hits[sec] < 255) m->sector_hits[sec]++;
-
-    // High multipath spread or weak RSSI while facing this sector -> closer obstacle/wall ahead!
     float rel = spread - m->base_spread;
     float rssi_dist = clampf(pd_distance_m(rssi) / MM_CELL_M, 2.5f, 8.0f);
     if (spread >= 0.26f || rel >= 0.05f) {
-        // Higher spread = closer reflecting wall (2.5..6.5 cells = 1.25..3.25 m)
         float wall_d = clampf(7.0f - (spread - 0.18f) * 11.0f, 2.5f, rssi_dist);
         int boost = (int)(16.0f + (spread - 0.22f) * 85.0f);
-        if (boost < 14) boost = 14;
-        if (boost > 42) boost = 42;
-        cast_forward_beam(m, m->heading, wall_d, boost);
+        cast_forward_beam(m, m->heading, wall_d, boost < 14 ? 14 : boost > 42 ? 42 : boost);
     } else {
-        // Low spread = open corridor ahead -> carve free space!
         cast_forward_beam(m, m->heading, clampf(rssi_dist, 3.0f, 7.0f), 0);
     }
-    (void)mac;
 }
 
 static void project_corridor(float out[MM_GRID_H][MM_GRID_W], float ax, float ay, float bx, float by, float intensity)
@@ -650,12 +662,12 @@ static uint32_t fnv1a(const uint8_t *p, int n)
     return h;
 }
 
+    // Compact binary persistence: serialize grid + nodes directly with FNV-1a checksum
 int mm_serialize(const mm_state_t *m, uint8_t *buf, int cap)
 {
     if (!m || !buf) return 0;
     int total = (int)sizeof(nmap_hdr_t) + MM_GRID_W * MM_GRID_H * 3 + m->n_nodes * (int)sizeof(nmap_node_t) + 4;
     if (cap < total) return 0;
-
     nmap_hdr_t hdr = { {'N','M','A','P'}, NMAP_VER, MM_GRID_W, MM_GRID_H, (uint8_t)m->n_nodes,
                        (uint8_t)m->cur_x, (uint8_t)m->cur_y, (int8_t)m->router_idx,
                        (uint8_t)m->mode, (uint8_t)m->view, m->scan_count };
@@ -663,18 +675,13 @@ int mm_serialize(const mm_state_t *m, uint8_t *buf, int cap)
     memcpy(p, &hdr, sizeof hdr); p += sizeof hdr;
     for (int y = 0; y < MM_GRID_H; y++)
         for (int x = 0; x < MM_GRID_W; x++) {
-            *p++ = m->grid[y][x].free_conf;
-            *p++ = m->grid[y][x].wall_conf;
-            *p++ = m->grid[y][x].flags;
+            *p++ = m->grid[y][x].free_conf; *p++ = m->grid[y][x].wall_conf; *p++ = m->grid[y][x].flags;
         }
     for (int i = 0; i < m->n_nodes; i++) {
-        nmap_node_t a;
+        nmap_node_t a = { {0}, m->nodes[i].kind, m->nodes[i].channel, m->nodes[i].best_rssi, m->nodes[i].samples,
+                          (uint8_t)(m->nodes[i].est_x * 8.0f), (uint8_t)(m->nodes[i].est_y * 8.0f),
+                          (uint8_t)(m->nodes[i].est_z * 16.0f) };
         memcpy(a.mac, m->nodes[i].mac, 6);
-        a.kind = m->nodes[i].kind; a.channel = m->nodes[i].channel;
-        a.best_rssi = m->nodes[i].best_rssi; a.samples = m->nodes[i].samples;
-        a.est_x_q = (uint8_t)clampf(m->nodes[i].est_x * 8.0f, 0.0f, 255.0f);
-        a.est_y_q = (uint8_t)clampf(m->nodes[i].est_y * 8.0f, 0.0f, 255.0f);
-        a.est_z_q = (uint8_t)clampf(m->nodes[i].est_z * 16.0f, 0.0f, 255.0f);
         memcpy(p, &a, sizeof a); p += sizeof a;
     }
     uint32_t crc = fnv1a(buf, (int)(p - buf));

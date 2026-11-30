@@ -529,6 +529,7 @@ extern "C" void nucleo_register_ble(void);
 extern "C" void nucleo_register_sentinel(void);
 extern "C" void nucleo_register_airspace(void);
 extern "C" void nucleo_register_presence(void);
+extern "C" void nucleo_register_minimap(void);
 extern "C" void nucleo_register_store(void);
 extern "C" void nucleo_ble_keep_next_boot(void);   // keep BLE for the next (Solo) boot — NX_BLE apps
 extern "C" void nucleo_register_fido(void);
@@ -654,7 +655,7 @@ void nucleo_app_register_builtins(void)
     // System (settings, device, voice control)
     nucleo_register_wifi(); nucleo_register_info(); nucleo_register_sysmon(); nucleo_register_theme(); nucleo_register_notify(); nucleo_register_voice(); nucleo_register_updates();
     // Security (authorized testing)
-    nucleo_register_evilportal(); nucleo_register_wifiatk(); nucleo_register_beacon(); nucleo_register_sniffer(); nucleo_register_ethernet(); nucleo_register_ble(); nucleo_register_sentinel(); nucleo_register_airspace(); nucleo_register_presence(); nucleo_register_store(); nucleo_register_fido(); nucleo_register_payloads();
+    nucleo_register_evilportal(); nucleo_register_wifiatk(); nucleo_register_beacon(); nucleo_register_sniffer(); nucleo_register_ethernet(); nucleo_register_ble(); nucleo_register_sentinel(); nucleo_register_airspace(); nucleo_register_presence(); nucleo_register_minimap(); nucleo_register_store(); nucleo_register_fido(); nucleo_register_payloads();
 }
 
 // ---- app lifecycle ----------------------------------------------------------

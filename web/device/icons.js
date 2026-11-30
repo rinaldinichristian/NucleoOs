@@ -464,6 +464,14 @@ export function drawIcon(g, id, cx, cy, s) {
       break;
     }
 
+    case 'minimap':                                  // floorplan walls + Wi-Fi radar dot
+      g.frr(cx - s * 0.92, cy - s * 0.78, s * 1.84, s * 1.56, s * 0.18);
+      g.frr(cx - s * 0.74, cy - s * 0.60, s * 1.48, s * 1.20, s * 0.08, g.bg);
+      g.bx(cx - s * 0.08, cy - s * 0.60, T * 0.7, s * 0.72);
+      g.bx(cx - s * 0.74, cy + s * 0.08, s * 0.58, T * 0.7);
+      g.fc(cx + s * 0.38, cy + s * 0.18, s * 0.26);
+      break;
+
     case 'device':                                   // the Cardputer itself: screen with an "i" + key rows
       g.frr(cx - s, cy - s * 0.8, 2 * s, s * 1.6, s * 0.2);
       g.frr(cx - s * 0.74, cy - s * 0.56, s * 1.48, s * 0.66, 2, g.bg);

@@ -153,6 +153,7 @@
     "gg:test": "node tools/anima-host/gg-check.mjs",
     "alarm:test": "node tools/alarm-host/run.mjs",
     "presence:test": "node tools/presence-host/run.mjs",
+    "minimap:test": "node tools/minimap-host/run.mjs",
     "store:test": "node tools/store-host/run.mjs",
     "native:test": "node tools/native/test.mjs",
     "native:gen": "node tools/native/gen-exports.mjs",

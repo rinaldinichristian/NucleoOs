@@ -197,6 +197,7 @@ static const struct { const char *id, *it, *en, *es, *fr, *de; } APP_NAME_TR[] =
     { "link",        "Vicino",              "Nearby",         "Cerca",          "Proche",           "Nahe" },
     { "mail",        "Posta",               "Mail",           "Correo",         "Courrier",         "Mail" },
     { "micspec",     "Spettro Mic",         "Mic Spectrum",   "Espectro Mic",   "Spectre Mic",      "Mik-Spektrum" },
+    { "minimap",     "Minimappa",           "Minimap",        "Minimapa",       "Minicarte",        "Minimap" },
     { "music",       "Musica",              "Music",          "Musica",         "Musique",          "Musik" },
     { "notepad",     "Note",                "Notes",          "Notas",          "Notes",            "Notizen" },
     { "notify",      "Notifiche",           "Notifications",  "Notificaciones", "Notifications",    "Hinweise" },
@@ -646,6 +647,13 @@ static void ui_icon(lgfx::v1::LGFXBase *g, int cx, int cy, int r, const char *id
           IBX(cx - s * 1.25f, cy - s * 1.15f, s * 1.5f, s * 2.3f, bg); }          // keep only their right side
         IFC(cx - s * 0.5f, cy - s * 0.4f, s * 0.28f, col);                       // head
         IRR(cx - s * 1.0f, cy + s * 0.0f, s * 1.0f, s * 0.82f, s * 0.4f, col);   // a bust: wide shoulders
+
+    } else if (!strcmp(id, "minimap")) {                                        // floorplan walls + Wi-Fi radar dot
+        IRR(cx - s * 0.92f, cy - s * 0.78f, s * 1.84f, s * 1.56f, s * 0.18f, col);
+        IRR(cx - s * 0.74f, cy - s * 0.60f, s * 1.48f, s * 1.20f, s * 0.08f, bg);
+        IBX(cx - s * 0.08f, cy - s * 0.60f, Tk * 0.7f, s * 0.72f, col);          // interior partition wall
+        IBX(cx - s * 0.74f, cy + s * 0.08f, s * 0.58f, Tk * 0.7f, col);          // horizontal wall stub
+        IFC(cx + s * 0.38f, cy + s * 0.18f, s * 0.26f, col);                     // presence/radar dot
 
     } else if (!strcmp(id, "device")) {                                         // the Cardputer itself: screen with an "i" + key rows
         IRR(cx - s, cy - s * 0.8f, 2 * s, s * 1.6f, s * 0.2f, col);                // body

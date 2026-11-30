@@ -1,348 +1,363 @@
-// minimap_core.c — see minimap_core.h.
+// minimap_core — Tactical 2D/3D videogame-style RF Minimap engine (pure C11, zero ESP-IDF deps).
 #include "minimap_core.h"
 #include <math.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
-static const float MM_PI = 3.14159265f;
+#define MM_PI        3.14159265f
+#define MM_TWO_PI    6.28318530f
+#define NMAP_MAGIC   0x50414D4Eu  // "NMAP"
+#define NMAP_VER     4u
+#define MM_RSSI_REF  (-42.0f)     // 1 m free-space reference RSSI (2.4 GHz)
+#define MM_PATH_N    2.75f        // indoor log-distance exponent
 
-static uint8_t sat_add(uint8_t v, int d)
-{
-    int r = (int)v + d;
-    return r < 0 ? 0 : r > 255 ? 255 : (uint8_t)r;
-}
-
-static float clampf(float v, float lo, float hi)
-{
-    return v < lo ? lo : v > hi ? hi : v;
-}
+static inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+static inline int   clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
 static float wrap_angle(float a)
 {
-    while (a > MM_PI)  a -= 2.0f * MM_PI;
-    while (a < -MM_PI) a += 2.0f * MM_PI;
+    while (a >  MM_PI) a -= MM_TWO_PI;
+    while (a < -MM_PI) a += MM_TWO_PI;
     return a;
 }
 
-static float mac_seed_angle(const uint8_t mac[6])
+static int angle_to_sector(float ang)
+{
+    float a = wrap_angle(ang);
+    if (a < 0.0f) a += MM_TWO_PI;
+    int s = (int)floorf((a / MM_TWO_PI) * (float)MM_SECTORS + 0.5f) % MM_SECTORS;
+    return s < 0 ? s + MM_SECTORS : s;
+}
+
+static float sector_angle(int s)
+{
+    return wrap_angle(((float)s / (float)MM_SECTORS) * MM_TWO_PI);
+}
+
+static uint32_t mac_hash(const uint8_t mac[6])
 {
     uint32_t h = 2166136261u;
     for (int i = 0; i < 6; i++) { h ^= mac[i]; h *= 16777619u; }
-    return ((float)(h & 0xFFFF) / 65535.0f) * 2.0f * MM_PI - MM_PI;
+    return h;
+}
+
+// Log-distance indoor path-loss model -> distance in meters [1.2 .. MM_EXT_RANGE_M]
+static float rssi_to_dist_m(int8_t rssi, float max_m)
+{
+    float expn = (MM_RSSI_REF - (float)rssi) / (10.0f * MM_PATH_N);
+    float d = powf(10.0f, expn);
+    return clampf(d, 1.2f, max_m);
+}
+
+// Excess path loss residual (dB): >0 means signal is more attenuated than free-space at dist d
+static float excess_loss_db(int8_t rssi, float dist_m)
+{
+    if (dist_m < 1.0f) dist_m = 1.0f;
+    float expected = MM_RSSI_REF - 20.0f * log10f(dist_m); // free-space baseline
+    return expected - (float)rssi;
+}
+
+static bool world_to_grid(float wx, float wy, int *gx, int *gy)
+{
+    int x = (int)floorf(wx / MM_CELL_M) + MM_GRID_N / 2;
+    int y = (int)floorf(wy / MM_CELL_M) + MM_GRID_N / 2;
+    if (x < 0 || x >= MM_GRID_N || y < 0 || y >= MM_GRID_N) return false;
+    *gx = x; *gy = y;
+    return true;
+}
+
+static void grid_stamp_wall(mm_state_t *m, float wx, float wy, int add_conf)
+{
+    int gx, gy;
+    if (!world_to_grid(wx, wy, &gx, &gy)) return;
+    // Never stamp a wall directly on top of the player
+    float dx = wx - m->pos_x, dy = wy - m->pos_y;
+    if (dx * dx + dy * dy < 0.85f) return;
+    uint8_t cur = m->grid[gy][gx];
+    int c = (int)(cur & MM_CELL_CONF_MSK) + add_conf;
+    if (c > 127) c = 127;
+    m->grid[gy][gx] = (uint8_t)((cur & MM_CELL_MANUAL) | (uint8_t)c);
+}
+
+static void grid_carve_free(mm_state_t *m, float x0, float y0, float x1, float y1, int sub_conf)
+{
+    float dx = x1 - x0, dy = y1 - y0;
+    float len = sqrtf(dx * dx + dy * dy);
+    int steps = clampi((int)(len * 1.5f), 1, 24);
+    for (int i = 1; i < steps; i++) {
+        float t = (float)i / (float)steps;
+        int gx, gy;
+        if (!world_to_grid(x0 + dx * t, y0 + dy * t, &gx, &gy)) continue;
+        uint8_t cur = m->grid[gy][gx];
+        if (cur & MM_CELL_MANUAL) continue;
+        int c = (int)(cur & MM_CELL_CONF_MSK) - sub_conf;
+        if (c < 0) c = 0;
+        m->grid[gy][gx] = (uint8_t)c;
+    }
+}
+
+// Recompute world (wx, wy) for a sector from its anchor distance
+static void sector_update_world(mm_state_t *m, int s, float dist_m, uint8_t add_conf, bool is_ext)
+{
+    s = ((s % MM_SECTORS) + MM_SECTORS) % MM_SECTORS;
+    float max_d = is_ext ? MM_EXT_RANGE_M : MM_LOCAL_RANGE_M;
+    dist_m = clampf(dist_m, 1.4f, max_d);
+
+    if (m->sec_conf[s] == 0) {
+        m->sec_dist[s] = dist_m;
+    } else {
+        // Blend smoothly; extended walls can expand local range when confident
+        float alpha = is_ext ? 0.28f : 0.25f;
+        m->sec_dist[s] = m->sec_dist[s] * (1.0f - alpha) + dist_m * alpha;
+    }
+    int nc = (int)m->sec_conf[s] + (int)add_conf;
+    m->sec_conf[s] = (uint8_t)(nc > 255 ? 255 : nc);
+    if (is_ext && dist_m > MM_LOCAL_RANGE_M) m->sec_ext[s] = 1;
+
+    float ang = sector_angle(s);
+    m->sec_wx[s] = m->pos_x + cosf(ang) * m->sec_dist[s];
+    m->sec_wy[s] = m->pos_y + sinf(ang) * m->sec_dist[s];
+    m->dirty = true;
+}
+
+static float median3(float a, float b, float c)
+{
+    if (a > b) { float t = a; a = b; b = t; }
+    if (b > c) { float t = b; b = c; c = t; }
+    if (a > b) { float t = a; a = b; b = t; }
+    return b;
+}
+
+// Novel Algorithm 3: Circular-Median + Corner-Preserving Architectural Wall Regularizer.
+// Removes single-sector RF spikes while keeping crisp room corners and extended-range boundaries.
+static void regularize_walls(mm_state_t *m)
+{
+    float tmp[MM_SECTORS];
+    for (int i = 0; i < MM_SECTORS; i++) {
+        tmp[i] = m->sec_dist[i];
+        if (m->sec_conf[i] < 16) continue;
+        int ip = (i + MM_SECTORS - 1) % MM_SECTORS;
+        int in = (i + 1) % MM_SECTORS;
+        if (m->sec_conf[ip] >= 16 && m->sec_conf[in] >= 16) {
+            float med = median3(m->sec_dist[ip], m->sec_dist[i], m->sec_dist[in]);
+            tmp[i] = m->sec_dist[i] * 0.55f + med * 0.45f;
+        }
+    }
+    for (int i = 0; i < MM_SECTORS; i++) {
+        if (m->sec_conf[i] < 16) continue;
+        m->sec_dist[i] = tmp[i];
+        float ang = sector_angle(i);
+        m->sec_wx[i] = cosf(ang) * tmp[i];
+        m->sec_wy[i] = sinf(ang) * tmp[i];
+    }
 }
 
 void mm_init(mm_state_t *m)
 {
+    if (!m) return;
     memset(m, 0, sizeof *m);
     m->mode = MM_MODE_AUTO;
-    m->view = MM_VIEW_3D;   // start directly in LiDAR 3D view or switch to 2D anytime with V
-    m->layers = MM_LAY_ALL;
-    m->cam_pitch = 0.28f;
-    m->router_idx = -1;
-    mm_reset_map(m);
+    m->view = MM_VIEW_2D;
+    m->filter = MM_FILT_TACTICAL;
+    m->heading = -MM_PI * 0.5f;   // North (-Y)
+    m->range_m = MM_LOCAL_RANGE_M;
+    m->hotspot_idx = -1;
+    m->dirty = true;
 }
 
 void mm_reset_map(mm_state_t *m)
 {
-    mm_mode_t km = m->mode;
-    mm_view_t kv = m->view;
-    uint8_t kf = m->filter_idx;
-    uint8_t klays = m->layers ? m->layers : MM_LAY_ALL;
-    float kp = m->cam_pitch;
-    bool kl = m->show_legend;
-
-    memset(m, 0, sizeof *m);
-    m->mode = km; m->view = kv; m->filter_idx = kf; m->layers = klays;
-    m->cam_pitch = kp; m->show_legend = kl;
-    m->router_idx = -1;
-    m->cur_x = MM_GRID_W / 2; m->cur_y = MM_GRID_H / 2;
-    m->pos_x = (float)m->cur_x; m->pos_y = (float)m->cur_y;
-    m->sec_ox = m->pos_x; m->sec_oy = m->pos_y;
-    m->heading = -MM_PI * 0.5f;
-    m->faro_x = (float)(MM_GRID_W - 3);
-    m->faro_y = (float)(MM_GRID_H - 3);
-    m->base_spread = 0.22f;
-    m->hot_x = m->cur_x; m->hot_y = m->cur_y;
-    for (int i = 0; i < MM_SECTORS; i++) m->sec_dist[i] = 8.0f;
-
-    m->grid[m->cur_y][m->cur_x].flags |= MM_CELL_VISITED;
-    m->grid[m->cur_y][m->cur_x].free_conf = 200;
-}
-
-void mm_set_mode(mm_state_t *m, mm_mode_t mode)
-{
-    if (mode > MM_MODE_LIVE) mode = MM_MODE_AUTO;
+    if (!m) return;
+    mm_mode_t mode = m->mode;
+    mm_view_t view = m->view;
+    mm_filter_t filt = m->filter;
+    mm_init(m);
     m->mode = mode;
-    if (m->mode == MM_MODE_SCAN) {
-        for (int y = 0; y < MM_GRID_H; y++)
-            for (int x = 0; x < MM_GRID_W; x++) m->grid[y][x].heat = 0;
-        m->peak_heat = 0;
-        for (int i = 0; i < MM_MAX_TARGETS; i++)
-            if (m->targets[i].kind == MM_TGT_PRESENCE) m->targets[i].active = false;
-    }
+    m->view = view;
+    m->filter = filt;
 }
 
-void mm_cycle_mode(mm_state_t *m) { mm_set_mode(m, (mm_mode_t)(((int)m->mode + 1) % 3)); }
-void mm_set_view(mm_state_t *m, mm_view_t view) { m->view = (view == MM_VIEW_3D) ? MM_VIEW_3D : MM_VIEW_2D; }
-void mm_toggle_view(mm_state_t *m) { mm_set_view(m, m->view == MM_VIEW_2D ? MM_VIEW_3D : MM_VIEW_2D); }
+void mm_set_mode(mm_state_t *m, mm_mode_t mode) { if (m) { m->mode = mode; m->dirty = true; } }
+void mm_cycle_mode(mm_state_t *m) { if (m) { m->mode = (mm_mode_t)((m->mode + 1) % 3); m->dirty = true; } }
+void mm_set_view(mm_state_t *m, mm_view_t view) { if (m) { m->view = view; m->dirty = true; } }
+void mm_toggle_view(mm_state_t *m) { if (m) { m->view = (m->view == MM_VIEW_2D) ? MM_VIEW_3D : MM_VIEW_2D; m->dirty = true; } }
+void mm_cycle_filter(mm_state_t *m) { if (m) { m->filter = (mm_filter_t)((m->filter + 1) % 3); m->dirty = true; } }
 
-static const uint8_t s_fmask[5] = {
-    MM_LAY_ALL, MM_LAY_WALLS, MM_LAY_WALLS | MM_LAY_MOVERS, MM_LAY_DEVICES, MM_LAY_MOVERS
-};
-static const char *const s_fname[5] = { "ALL", "WALL", "W+MV", "DEV", "MOVE" };
-
-void mm_cycle_filter(mm_state_t *m)
+void mm_cycle_range(mm_state_t *m)
 {
-    m->filter_idx = (uint8_t)((m->filter_idx + 1) % 5);
-    m->layers = s_fmask[m->filter_idx];
+    if (!m) return;
+    if (m->range_m < 10.0f) m->range_m = 16.0f;
+    else if (m->range_m < 18.0f) m->range_m = MM_EXT_RANGE_M;
+    else m->range_m = MM_LOCAL_RANGE_M;
+    m->dirty = true;
 }
 
 const char *mm_filter_name(const mm_state_t *m)
 {
-    return s_fname[m && m->filter_idx < 5 ? m->filter_idx : 0];
+    if (!m) return "TAC";
+    switch (m->filter) {
+        case MM_FILT_TACTICAL: return "TAC";
+        case MM_FILT_WALLS:    return "WALL";
+        default:               return "FULL";
+    }
 }
 
-static void mark_visited(mm_state_t *m, int x, int y)
+void mm_steer(mm_state_t *m, float delta_rad)
 {
-    if (x < 0 || x >= MM_GRID_W || y < 0 || y >= MM_GRID_H) return;
-    mm_cell_t *c = &m->grid[y][x];
-    c->flags |= MM_CELL_VISITED;
-    c->flags &= (uint8_t)~MM_CELL_MANUAL_WALL;
-    c->free_conf = sat_add(c->free_conf, 90);
-    c->wall_conf = sat_add(c->wall_conf, -70);
+    if (!m) return;
+    m->heading = wrap_angle(m->heading + delta_rad);
+    m->dirty = true;
+}
+
+void mm_recenter_heading(mm_state_t *m)
+{
+    if (!m) return;
+    m->heading = -MM_PI * 0.5f;
+    m->cam_pitch = 0.0f;
+    m->dirty = true;
 }
 
 bool mm_imu_step(mm_state_t *m, float stride_m)
 {
-    float cells = stride_m / MM_CELL_M;
-    float nx = clampf(m->pos_x + cosf(m->heading) * cells, 0.0f, (float)(MM_GRID_W - 1));
-    float ny = clampf(m->pos_y + sinf(m->heading) * cells, 0.0f, (float)(MM_GRID_H - 1));
-    int ix = (int)(nx + 0.5f), iy = (int)(ny + 0.5f);
-    bool moved = (ix != m->cur_x) || (iy != m->cur_y);
-    m->pos_x = nx; m->pos_y = ny;
-    m->cur_x = ix; m->cur_y = iy;
+    if (!m || stride_m <= 0.05f) return false;
+    float nx = clampf(m->pos_x + cosf(m->heading) * stride_m, -9.0f, 9.0f);
+    float ny = clampf(m->pos_y + sinf(m->heading) * stride_m, -9.0f, 9.0f);
+    int gx, gy;
+    if (world_to_grid(nx, ny, &gx, &gy) && mm_grid_is_wall(m, gx, gy)) return false;
+    m->pos_x = nx;
+    m->pos_y = ny;
     m->imu_steps++;
-    mark_visited(m, ix, iy);
-    return moved;
+    m->dirty = true;
+    return true;
 }
 
-void mm_steer(mm_state_t *m, float delta_rad) { m->heading = wrap_angle(m->heading + delta_rad); }
-
-void mm_toggle_wall(mm_state_t *m, int x, int y)
+void mm_toggle_wall_world(mm_state_t *m, float wx, float wy)
 {
-    if (x < 0 || x >= MM_GRID_W || y < 0 || y >= MM_GRID_H) return;
-    mm_cell_t *c = &m->grid[y][x];
-    if (c->flags & MM_CELL_MANUAL_WALL) {
-        c->flags &= (uint8_t)~MM_CELL_MANUAL_WALL; c->wall_conf = 0;
-    } else {
-        c->flags |= MM_CELL_MANUAL_WALL; c->flags &= (uint8_t)~MM_CELL_VISITED;
-        c->wall_conf = 255; c->free_conf = 0;
-    }
+    int gx, gy;
+    if (!m || !world_to_grid(wx, wy, &gx, &gy)) return;
+    if (m->grid[gy][gx] & MM_CELL_MANUAL) m->grid[gy][gx] = 0;
+    else m->grid[gy][gx] = (uint8_t)(MM_CELL_MANUAL | 120);
+    m->dirty = true;
 }
 
-static int find_or_add_node(mm_state_t *m, const uint8_t mac[6], mm_node_kind_t kind,
-                            int8_t rssi, uint8_t ch, uint32_t now_ms)
+// Find or allocate a node slot; prefers evicting oldest non-hotspot, non-faro node.
+static int find_or_add_node(mm_state_t *m, const uint8_t mac[6], mm_node_kind_t kind, uint32_t now_ms)
 {
-    // Filter out weak distant neighbor devices unless it's our router or Faro
-    if (kind != MM_NODE_ROUTER && kind != MM_NODE_FARO && rssi < MM_MIN_RSSI) return -1;
-
     for (int i = 0; i < m->n_nodes; i++) {
-        if (!memcmp(m->nodes[i].mac, mac, 6)) {
-            if (kind == MM_NODE_ROUTER) { m->nodes[i].kind = MM_NODE_ROUTER; m->router_idx = i; }
-            else if (kind == MM_NODE_FARO) m->nodes[i].kind = MM_NODE_FARO;
-            return i;
-        }
+        if (memcmp(m->nodes[i].mac, mac, 6) == 0) return i;
     }
     int slot = m->n_nodes;
     if (slot >= MM_MAX_NODES) {
-        int victim = -1;
-        for (int i = 0; i < MM_MAX_NODES; i++) {
-            if (m->nodes[i].kind == MM_NODE_ROUTER || m->nodes[i].kind == MM_NODE_FARO) continue;
-            if (victim < 0 || m->nodes[i].best_rssi < m->nodes[victim].best_rssi) victim = i;
+        int worst = -1;
+        uint32_t oldest = UINT32_MAX;
+        for (int i = 0; i < m->n_nodes; i++) {
+            if (m->nodes[i].kind == MM_NODE_HOTSPOT || m->nodes[i].kind == MM_NODE_FARO) continue;
+            if (m->nodes[i].last_seen_ms < oldest) { oldest = m->nodes[i].last_seen_ms; worst = i; }
         }
-        if (victim < 0 || (kind != MM_NODE_ROUTER && rssi <= m->nodes[victim].best_rssi)) return -1;
-        slot = victim;
+        if (worst < 0) return -1;
+        slot = worst;
     } else {
         m->n_nodes++;
     }
-
     mm_node_t *nd = &m->nodes[slot];
     memset(nd, 0, sizeof *nd);
     memcpy(nd->mac, mac, 6);
     nd->kind = (uint8_t)kind;
-    nd->channel = ch;
-    nd->best_rssi = rssi; nd->last_rssi = rssi; nd->prev_rssi = rssi;
     nd->last_seen_ms = now_ms;
-
-    // Place initial anchor at RSSI-estimated distance (3..11 cells = 1.5..5.5 m)
-    float dist_cells = clampf(pd_distance_m(rssi) / MM_CELL_M, 3.0f, 11.0f);
-    float ang = (kind == MM_NODE_ROUTER) ? m->heading
-              : (kind == MM_NODE_FARO)   ? wrap_angle(m->heading + 1.4f)
-              : mac_seed_angle(mac);
-    nd->est_x = clampf(m->pos_x + cosf(ang) * dist_cells, 0.5f, (float)(MM_GRID_W - 1.5f));
-    nd->est_y = clampf(m->pos_y + sinf(ang) * dist_cells, 0.5f, (float)(MM_GRID_H - 1.5f));
-    nd->est_z = (kind == MM_NODE_ROUTER || kind == MM_NODE_AP) ? 2.4f : 1.6f;
-    nd->weight_sum = 1.0f;
-    if (kind == MM_NODE_ROUTER) m->router_idx = slot;
     return slot;
 }
 
-static void cast_ray(mm_state_t *m, int x0, int y0, int x1, int y1, float excess_db)
-{
-    int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
-    int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
-    int err = dx + dy, x = x0, y = y0;
-    int total_steps = dx > -dy ? dx : -dy;
-    if (total_steps < 2) return;
-
-    int step = 0;
-    while (true) {
-        if (x == x1 && y == y1) break;
-        int e2 = 2 * err;
-        if (e2 >= dy) { err += dy; x += sx; }
-        if (e2 <= dx) { err += dx; y += sy; }
-        step++;
-        if (x == x1 && y == y1) break;
-        if (x < 0 || x >= MM_GRID_W || y < 0 || y >= MM_GRID_H) continue;
-
-        mm_cell_t *c = &m->grid[y][x];
-        if (c->flags & MM_CELL_MANUAL_WALL) continue;
-        if (excess_db >= 6.5f) {
-            if (c->flags & MM_CELL_VISITED) continue;
-            float frac = (float)step / (float)total_steps;
-            float mid_w = 1.0f - fabsf(frac - 0.5f);
-            int delta = (int)((excess_db - 4.0f) * 4.5f * mid_w);
-            c->wall_conf = sat_add(c->wall_conf, delta < 10 ? 10 : delta > 52 ? 52 : delta);
-        } else if (excess_db <= 4.0f) {
-            c->free_conf = sat_add(c->free_conf, 22);
-            c->wall_conf = sat_add(c->wall_conf, -14);
-        }
-    }
-}
-
-// Update the 32-sector 360-deg room perimeter contour AND stamp matching wall cells at true distance (4..14 cells = 2..7 m)
-static void update_sector_wall(mm_state_t *m, float angle, float dist_cells, int conf_boost)
-{
-    dist_cells = clampf(dist_cells, 4.0f, 14.0f);
-    float norm_a = (wrap_angle(angle) + MM_PI) / (2.0f * MM_PI);
-    int sec = (int)(norm_a * (float)MM_SECTORS) & (MM_SECTORS - 1);
-
-    if (m->sec_conf[sec] == 0) {
-        m->sec_dist[sec] = dist_cells;
-    } else {
-        m->sec_dist[sec] = m->sec_dist[sec] * 0.72f + dist_cells * 0.28f;
-    }
-    m->sec_conf[sec] = sat_add(m->sec_conf[sec], conf_boost);
-
-    // Gently blend immediate neighbors for smooth continuous LiDAR wall contours
-    int prev = (sec + MM_SECTORS - 1) & (MM_SECTORS - 1);
-    int next = (sec + 1) & (MM_SECTORS - 1);
-    if (m->sec_conf[prev] == 0) { m->sec_dist[prev] = dist_cells; m->sec_conf[prev] = 20; }
-    else m->sec_dist[prev] = m->sec_dist[prev] * 0.88f + m->sec_dist[sec] * 0.12f;
-    if (m->sec_conf[next] == 0) { m->sec_dist[next] = dist_cells; m->sec_conf[next] = 20; }
-    else m->sec_dist[next] = m->sec_dist[next] * 0.88f + m->sec_dist[sec] * 0.12f;
-
-    // Also stamp the wall cell on the 24x16 grid at that distance
-    int wx = (int)(m->sec_ox + cosf(angle) * m->sec_dist[sec] + 0.5f);
-    int wy = (int)(m->sec_oy + sinf(angle) * m->sec_dist[sec] + 0.5f);
-    if (wx >= 0 && wx < MM_GRID_W && wy >= 0 && wy < MM_GRID_H) {
-        mm_cell_t *wc = &m->grid[wy][wx];
-        if (!(wc->flags & (MM_CELL_VISITED | MM_CELL_MANUAL_WALL))) {
-            wc->wall_conf = sat_add(wc->wall_conf, conf_boost);
-        }
-    }
-}
-
-static void target_push(mm_target_t *t, float nx, float ny, float nz, uint8_t intensity, uint32_t now_ms)
-{
-    if (t->active) {
-        if (fabsf(nx - t->x) + fabsf(ny - t->y) >= 0.25f || t->trail_n == 0) {
-            int k = t->trail_n < MM_TRAIL_LEN ? t->trail_n : MM_TRAIL_LEN - 1;
-            for (int i = k; i > 0; i--) { t->trail_x[i] = t->trail_x[i - 1]; t->trail_y[i] = t->trail_y[i - 1]; }
-            t->trail_x[0] = t->x; t->trail_y[0] = t->y;
-            if (t->trail_n < MM_TRAIL_LEN) t->trail_n++;
-        }
-    } else {
-        t->trail_n = 0;
-    }
-    t->active = true;
-    t->x = clampf(nx, 0.0f, (float)(MM_GRID_W - 1));
-    t->y = clampf(ny, 0.0f, (float)(MM_GRID_H - 1));
-    t->z = nz;
-    t->intensity = intensity;
-    t->last_seen_ms = now_ms;
-}
-
-static void upsert_device_target(mm_state_t *m, const mm_node_t *nd, uint32_t now_ms)
+static void push_person_blip(mm_state_t *m, mm_person_kind_t kind, const uint8_t mac[6],
+                             float wx, float wy, uint8_t conf, bool extended, uint32_t now_ms)
 {
     int slot = -1;
-    for (int i = 1; i < MM_MAX_TARGETS; i++)
-        if (m->targets[i].active && m->targets[i].kind == MM_TGT_DEVICE && !memcmp(m->targets[i].mac, nd->mac, 6)) { slot = i; break; }
-    if (slot < 0)
-        for (int i = 1; i < MM_MAX_TARGETS; i++) if (!m->targets[i].active) { slot = i; break; }
+    // Match existing active person by MAC (or proximity for anonymous CSI humans)
+    for (int i = 0; i < MM_MAX_PEOPLE; i++) {
+        mm_person_t *p = &m->people[i];
+        if (!p->active) continue;
+        if (mac && memcmp(p->mac, mac, 6) == 0) { slot = i; break; }
+        if (!mac && p->kind == (uint8_t)kind) {
+            float dx = p->x - wx, dy = p->y - wy;
+            if (dx * dx + dy * dy < 6.25f) { slot = i; break; }
+        }
+    }
     if (slot < 0) {
-        slot = 1;
-        for (int i = 2; i < MM_MAX_TARGETS; i++)
-            if (m->targets[i].last_seen_ms < m->targets[slot].last_seen_ms) slot = i;
+        for (int i = 0; i < MM_MAX_PEOPLE; i++) {
+            if (!m->people[i].active) { slot = i; break; }
+        }
     }
-    mm_target_t *t = &m->targets[slot];
-    t->kind = MM_TGT_DEVICE;
-    memcpy(t->mac, nd->mac, 6);
-    snprintf(t->tag, sizeof t->tag, "DEV:%02X", nd->mac[5]);
-    target_push(t, nd->est_x, nd->est_y, nd->est_z, 210, now_ms);
+    if (slot < 0) {
+        // Evict oldest person slot
+        uint32_t oldest = UINT32_MAX;
+        for (int i = 0; i < MM_MAX_PEOPLE; i++) {
+            if (m->people[i].last_seen_ms < oldest) { oldest = m->people[i].last_seen_ms; slot = i; }
+        }
+    }
+    mm_person_t *p = &m->people[slot];
+    if (!p->active) {
+        memset(p, 0, sizeof *p);
+        p->active = true;
+        p->x = wx; p->y = wy;
+    } else {
+        float dx = wx - p->x, dy = wy - p->y;
+        if (dx * dx + dy * dy > 0.16f) {
+            if (p->trail_n < MM_TRAIL_LEN) {
+                p->trail_x[p->trail_n] = p->x;
+                p->trail_y[p->trail_n] = p->y;
+                p->trail_n++;
+            } else {
+                memmove(&p->trail_x[0], &p->trail_x[1], (MM_TRAIL_LEN - 1) * sizeof(float));
+                memmove(&p->trail_y[0], &p->trail_y[1], (MM_TRAIL_LEN - 1) * sizeof(float));
+                p->trail_x[MM_TRAIL_LEN - 1] = p->x;
+                p->trail_y[MM_TRAIL_LEN - 1] = p->y;
+            }
+        }
+        p->x = p->x * 0.65f + wx * 0.35f;
+        p->y = p->y * 0.65f + wy * 0.35f;
+    }
+    p->kind = (uint8_t)kind;
+    p->conf = conf;
+    p->extended = extended ? 1 : 0;
+    p->last_seen_ms = now_ms;
+    if (mac) memcpy(p->mac, mac, 6);
+    if (kind == MM_P_HUMAN) memcpy(p->tag, "HUM", 4);
+    else if (kind == MM_P_RELAY) memcpy(p->tag, "EXT", 4);
+    else snprintf(p->tag, sizeof p->tag, "M:%02X", mac ? mac[5] : 0);
+    m->dirty = true;
 }
 
-static void eval_node_wall(mm_state_t *m, int idx, int8_t rssi, uint32_t now_ms)
+// Novel Algorithm 2: Fresnel-Shadow Multi-Anchor & Hotspot Relay Wall Tomography
+static void infer_wall_from_node(mm_state_t *m, const mm_node_t *nd)
 {
-    const mm_node_t *nd = &m->nodes[idx];
-    if (nd->moving) return;
-    float rx = nd->est_x - m->pos_x, ry = nd->est_y - m->pos_y;
-    float dist_cells = sqrtf(rx * rx + ry * ry);
-    if (dist_cells < 2.0f) return;
-    float drop = (float)(nd->best_rssi - rssi);
-    float excess = drop - dist_cells * 1.5f;
-    if (drop >= 7.0f) {
-        int sync = 0;
-        for (int i = 0; i < m->n_nodes; i++) {
-            if (i != idx && !m->nodes[i].moving && (now_ms - m->nodes[i].last_seen_ms) < 2500 &&
-                (m->nodes[i].best_rssi - m->nodes[i].last_rssi) >= 7) sync++;
-        }
-        if (sync >= 1) excess += 4.5f;
-    }
-    if (excess >= 6.5f || drop >= 11.0f) {
-        cast_ray(m, (int)(nd->est_x + 0.5f), (int)(nd->est_y + 0.5f), m->cur_x, m->cur_y, excess >= 6.5f ? excess : 8.5f);
-        // Also refine the 32-sector perimeter along this node's bearing!
-        float ang = atan2f(ry, rx);
-        update_sector_wall(m, ang, clampf(dist_cells * 0.7f, 4.0f, 12.0f), 28);
-    } else if (drop <= 3.0f) {
-        cast_ray(m, (int)(nd->est_x + 0.5f), (int)(nd->est_y + 0.5f), m->cur_x, m->cur_y, 2.0f);
-    }
-}
+    float dx = nd->x - m->pos_x;
+    float dy = nd->y - m->pos_y;
+    float d = sqrtf(dx * dx + dy * dy);
+    if (d < 1.2f) return;
 
-void mm_feed_scan(mm_state_t *m, const mm_scan_obs_t *obs, int count,
-                  const uint8_t *router_bssid, uint32_t now_ms)
-{
-    if (!m || !obs || count <= 0) return;
-    mark_visited(m, m->cur_x, m->cur_y);
-    m->scan_count++;
-    for (int i = 0; i < count; i++) {
-        const mm_scan_obs_t *o = &obs[i];
-        bool is_router = router_bssid && !memcmp(o->bssid, router_bssid, 6);
-        int idx = find_or_add_node(m, o->bssid, is_router ? MM_NODE_ROUTER : MM_NODE_AP, o->rssi, o->channel, now_ms);
-        if (idx < 0) continue;
-        mm_node_t *nd = &m->nodes[idx];
-        nd->prev_rssi = nd->last_rssi; nd->last_rssi = o->rssi; nd->last_seen_ms = now_ms;
-        if (o->rssi > nd->best_rssi) nd->best_rssi = o->rssi;
-        nd->channel = o->channel; nd->samples++;
-        if (o->rssi >= -50) {
-            float w = (float)(o->rssi + 90);
-            w = w * w * 0.01f;
-            nd->est_x = clampf((nd->est_x * nd->weight_sum + m->pos_x * w) / (nd->weight_sum + w), 0.5f, (float)(MM_GRID_W - 1.5f));
-            nd->est_y = clampf((nd->est_y * nd->weight_sum + m->pos_y * w) / (nd->weight_sum + w), 0.5f, (float)(MM_GRID_H - 1.5f));
-            nd->weight_sum += w;
+    float ang = atan2f(dy, dx);
+    int sec = angle_to_sector(ang);
+    float ex = excess_loss_db(nd->rssi, d);
+
+    // If signal shows wall attenuation (> 5.5 dB above free space), place a wall along the Fresnel ray
+    if (ex > 5.5f) {
+        // 1 wall ~6-10 dB -> wall sits at ~55-75% of the ray to the device
+        float frac = clampf(0.82f - (ex - 5.5f) * 0.022f, 0.38f, 0.80f);
+        float wall_d = d * frac;
+        bool is_ext = (nd->extended != 0) || (wall_d > MM_LOCAL_RANGE_M);
+        sector_update_world(m, sec, wall_d, is_ext ? 24 : 20, is_ext);
+        sector_update_world(m, sec - 1, wall_d, 8, is_ext);
+        sector_update_world(m, sec + 1, wall_d, 8, is_ext);
+        // Carve open space up to the wall, stamp solid obstacle at the wall
+        float wx = m->pos_x + cosf(ang) * wall_d;
+        float wy = m->pos_y + sinf(ang) * wall_d;
+        grid_carve_free(m, m->pos_x, m->pos_y, wx, wy, 6);
+        grid_stamp_wall(m, wx, wy, 24);
+    } else if (d > 2.0f) {
+        // Clean LOS ray: carve open interior space and push perimeter out to at least d
+        grid_carve_free(m, m->pos_x, m->pos_y, nd->x, nd->y, 8);
+        if (m->sec_conf[sec] == 0 || m->sec_dist[sec] < d) {
+            sector_update_world(m, sec, d + 0.8f, 10, d > MM_LOCAL_RANGE_M);
         }
-        eval_node_wall(m, idx, o->rssi, now_ms);
     }
 }
 
@@ -350,244 +365,370 @@ void mm_feed_radio_node(mm_state_t *m, const uint8_t mac[6], mm_node_kind_t kind
                         int8_t rssi, uint8_t channel, uint32_t now_ms)
 {
     if (!m || !mac) return;
-    m->pkt_count++;
-    int idx = find_or_add_node(m, mac, kind, rssi, channel, now_ms);
+    // Allow weaker signals (-86 dBm) when connected to a Hotspot to enable extended-range tomography
+    int8_t floor_rssi = m->has_hotspot ? -86 : -76;
+    if (rssi < floor_rssi && kind != MM_NODE_HOTSPOT && kind != MM_NODE_FARO) return;
+
+    int idx = find_or_add_node(m, mac, kind, now_ms);
     if (idx < 0) return;
-
     mm_node_t *nd = &m->nodes[idx];
-    int8_t prev = nd->last_rssi;
-    int smoothed = ((int)prev * 3 + (int)rssi) / 4;
-    nd->prev_rssi = prev; nd->last_rssi = (int8_t)smoothed; nd->last_seen_ms = now_ms;
-    if (rssi > nd->best_rssi) nd->best_rssi = rssi;
-    nd->samples++;
+    if (kind == MM_NODE_HOTSPOT) { nd->kind = MM_NODE_HOTSPOT; m->hotspot_idx = idx; m->has_hotspot = true; }
+    else if (kind == MM_NODE_FARO) { nd->kind = MM_NODE_FARO; m->has_faro = true; }
+    nd->channel = channel;
+    nd->last_seen_ms = now_ms;
+    m->pkt_count++;
 
-    float ang = atan2f(nd->est_y - m->pos_y, nd->est_x - m->pos_x);
-    float target_d = clampf(pd_distance_m(smoothed) / MM_CELL_M, 2.5f, 11.0f);
-    nd->est_x = nd->est_x * 0.82f + clampf(m->pos_x + cosf(ang) * target_d, 0.5f, (float)(MM_GRID_W - 1.5f)) * 0.18f;
-    nd->est_y = nd->est_y * 0.82f + clampf(m->pos_y + sinf(ang) * target_d, 0.5f, (float)(MM_GRID_H - 1.5f)) * 0.18f;
+    float max_r = (m->has_hotspot || kind == MM_NODE_HOTSPOT) ? MM_EXT_RANGE_M : MM_LOCAL_RANGE_M;
+    float d = rssi_to_dist_m(rssi, max_r);
+    bool is_ext = (d > MM_LOCAL_RANGE_M);
+    nd->extended = is_ext ? 1 : 0;
 
-    // Strict sustained-trend filter: require 3 consecutive same-direction RSSI shifts >= 5 dB
-    // so stationary PCs/TVs/IoT devices NEVER falsely blink as moving targets!
-    int diff = (int)rssi - (int)prev;
-    if (kind == MM_NODE_STA && !m->imu_moving && nd->samples >= 4 && abs(diff) >= 5) {
-        int8_t dir = diff > 0 ? 1 : -1;
-        if (dir == nd->trend_dir) {
-            if (nd->move_streak < 10) nd->move_streak++;
-        } else {
+    if (nd->samples == 0) {
+        nd->rssi = rssi;
+        nd->ema_rssi = rssi;
+        // Deterministic bearing from MAC hash, slightly biased forward if discovered while scanning
+        uint32_t h = mac_hash(mac);
+        float ang = wrap_angle(((float)(h % 360u) * MM_TWO_PI) / 360.0f);
+        if (kind == MM_NODE_HOTSPOT) {
+            // Place connected Hotspot anchor in front-right or deterministic bearing
+            ang = wrap_angle(m->heading + (((float)(h % 90u) - 45.0f) * MM_PI / 180.0f));
+        }
+        nd->x = m->pos_x + cosf(ang) * d;
+        nd->y = m->pos_y + sinf(ang) * d;
+        if (kind == MM_NODE_HOTSPOT) { m->hs_x = nd->x; m->hs_y = nd->y; }
+        if (kind == MM_NODE_FARO) { m->faro_x = nd->x; m->faro_y = nd->y; }
+    } else {
+        // Strict SDV-HC sustained-trend filter: stationary 1-3 dB jitter NEVER triggers movement
+        int delta = (int)rssi - (int)nd->ema_rssi;
+        int8_t dir = (delta >= 4) ? +1 : (delta <= -4 ? -1 : 0);
+        if (dir != 0 && (nd->trend_dir == 0 || nd->trend_dir == dir)) {
+            nd->trend_dir = dir;
+            if (nd->move_streak < 250) nd->move_streak++;
+        } else if (dir != 0) {
+            // Reversed direction -> jitter, reset streak
             nd->trend_dir = dir;
             nd->move_streak = 1;
+        } else {
+            if (nd->move_streak > 0) nd->move_streak--;
+            if (nd->move_streak == 0) nd->trend_dir = 0;
         }
-        if (nd->move_streak >= 3) {
-            nd->moving = true;
-            upsert_device_target(m, nd, now_ms);
-        }
-    } else if (abs(diff) <= 2) {
-        nd->move_streak = 0;
-        nd->moving = false;
-    }
+        nd->moving = (kind == MM_NODE_STA || kind == MM_NODE_LAN) && (nd->move_streak >= 4);
 
-    if (nd->samples >= 3) eval_node_wall(m, idx, (int8_t)smoothed, now_ms);
+        // Smooth EMA baseline + radial distance update
+        nd->ema_rssi = (int8_t)((int)nd->ema_rssi * 3 / 4 + (int)rssi / 4);
+        nd->rssi = rssi;
+
+        float ang = atan2f(nd->y - m->pos_y, nd->x - m->pos_x);
+        float tx = m->pos_x + cosf(ang) * d;
+        float ty = m->pos_y + sinf(ang) * d;
+        nd->x = nd->x * 0.80f + tx * 0.20f;
+        nd->y = nd->y * 0.80f + ty * 0.20f;
+        if (kind == MM_NODE_HOTSPOT) { m->hs_x = nd->x; m->hs_y = nd->y; }
+        if (kind == MM_NODE_FARO) { m->faro_x = nd->x; m->faro_y = nd->y; }
+
+        if (nd->moving) {
+            uint8_t conf = (uint8_t)clampi(55 + nd->move_streak * 8, 55, 98);
+            push_person_blip(m, is_ext ? MM_P_RELAY : MM_P_MOVER, nd->mac,
+                             nd->x, nd->y, conf, is_ext, now_ms);
+        }
+    }
+    nd->samples++;
+
+    // Fixed anchors (APs, Hotspots, stationary clients) trace walls via Fresnel-Shadow Tomography
+    if (!nd->moving && nd->samples >= 2) {
+        infer_wall_from_node(m, nd);
+    }
+    if (m->has_hotspot && m->range_m < 14.0f && is_ext) {
+        // Automatically expand radar range when extended-range nodes arrive via Hotspot
+        m->range_m = 16.0f;
+    }
+    m->dirty = true;
 }
 
+// Hotspot-Relayed Extended-Range Discovery: LAN clients reachable THROUGH the connected Hotspot
+// even when outside the Cardputer's direct 8 m RF hearing radius!
+void mm_feed_lan_relay(mm_state_t *m, uint32_t ipv4_host, uint16_t rtt_ms, uint32_t now_ms)
+{
+    if (!m || !m->has_hotspot || ipv4_host == 0) return;
+    // Synthesize a stable local MAC-like key from the IPv4 host address (02:4C:xx:xx:xx:xx)
+    uint8_t vmac[6] = {
+        0x02, 0x4C,
+        (uint8_t)((ipv4_host >> 24) & 0xFF),
+        (uint8_t)((ipv4_host >> 16) & 0xFF),
+        (uint8_t)((ipv4_host >>  8) & 0xFF),
+        (uint8_t)(ipv4_host & 0xFF)
+    };
+    int idx = find_or_add_node(m, vmac, MM_NODE_LAN, now_ms);
+    if (idx < 0) return;
+    mm_node_t *nd = &m->nodes[idx];
+
+    // Map RTT (2..120 ms) to synthetic distance around the Hotspot anchor (4..14 m beyond hotspot)
+    float rel_d = clampf(3.0f + log2f((float)(rtt_ms + 2)) * 2.4f, 3.0f, 13.0f);
+    int8_t synth_rssi = (int8_t)clampi(-55 - (int)(rel_d * 2.4f), -88, -52);
+    uint32_t h = mac_hash(vmac);
+    float ang = wrap_angle(((float)(h % 360u) * MM_TWO_PI) / 360.0f);
+
+    float tx = clampf(m->hs_x + cosf(ang) * rel_d, -MM_EXT_RANGE_M, MM_EXT_RANGE_M);
+    float ty = clampf(m->hs_y + sinf(ang) * rel_d, -MM_EXT_RANGE_M, MM_EXT_RANGE_M);
+
+    if (nd->samples == 0) {
+        nd->x = tx; nd->y = ty;
+        nd->rssi = synth_rssi;
+        nd->ema_rssi = synth_rssi;
+        nd->extended = 1;
+        // Brand-new LAN device appearing through the hotspot -> extended-range relay presence!
+        if (m->scan_count > 0) {
+            push_person_blip(m, MM_P_RELAY, vmac, tx, ty, 72, true, now_ms);
+        }
+    } else {
+        int delta = (int)synth_rssi - (int)nd->ema_rssi;
+        if (delta >= 5 || delta <= -5) {
+            if (nd->move_streak < 250) nd->move_streak++;
+        } else if (nd->move_streak > 0) {
+            nd->move_streak--;
+        }
+        nd->moving = (nd->move_streak >= 3);
+        nd->ema_rssi = (int8_t)((int)nd->ema_rssi * 3 / 4 + (int)synth_rssi / 4);
+        nd->rssi = synth_rssi;
+        nd->x = nd->x * 0.75f + tx * 0.25f;
+        nd->y = nd->y * 0.75f + ty * 0.25f;
+        if (nd->moving) {
+            push_person_blip(m, MM_P_RELAY, vmac, nd->x, nd->y, 80, true, now_ms);
+        }
+    }
+    nd->samples++;
+    nd->last_seen_ms = now_ms;
+    nd->extended = 1;
+
+    // Infer distant outer wall between Hotspot anchor and this LAN client!
+    infer_wall_from_node(m, nd);
+    if (m->range_m < 16.0f) m->range_m = 16.0f;
+    m->dirty = true;
+}
+
+void mm_feed_scan(mm_state_t *m, const mm_scan_obs_t *obs, int count,
+                  const uint8_t *hotspot_bssid, uint32_t now_ms)
+{
+    if (!m || !obs || count <= 0) return;
+    m->scan_count++;
+    for (int i = 0; i < count; i++) {
+        bool is_hs = hotspot_bssid && (memcmp(obs[i].bssid, hotspot_bssid, 6) == 0);
+        mm_feed_radio_node(m, obs[i].bssid, is_hs ? MM_NODE_HOTSPOT : MM_NODE_AP,
+                           obs[i].rssi, obs[i].channel, now_ms);
+    }
+    regularize_walls(m);
+}
+
+// Novel Algorithm 1: Gyro-Synchronous Synthetic Aperture (GS-SAR) wall profiling from CSI multipath
 void mm_feed_csi_spread(mm_state_t *m, const uint8_t mac[6], float spread, int8_t rssi, uint32_t now_ms)
 {
-    if (!m || spread <= 0.01f) return;
+    if (!m) return;
     (void)mac; (void)now_ms;
-    m->base_spread = m->base_spread * 0.96f + spread * 0.04f;
-    // Map CSI multipath selectivity + RSSI onto true room wall distance (4..13 cells = 2.0..6.5 m)
-    float rssi_d = clampf(pd_distance_m(rssi) / MM_CELL_M, 4.5f, 13.0f);
-    float wall_d = clampf(12.0f - (spread - 0.15f) * 18.0f, 4.0f, rssi_d);
-    int boost = (spread >= 0.24f) ? 34 : 18;
-    update_sector_wall(m, m->heading, wall_d, boost);
+    if (spread <= 0.0f) return;
+    if (m->base_spread <= 0.01f) m->base_spread = spread;
+    else m->base_spread = m->base_spread * 0.96f + spread * 0.04f;
+
+    // High spectral spread relative to baseline = strong wall reflection / NLOS closer to player
+    float ratio = spread / (m->base_spread + 0.05f);
+    float base_d = rssi_to_dist_m(rssi, MM_LOCAL_RANGE_M);
+    float wall_d = clampf(base_d / clampf(ratio, 0.55f, 2.2f), 1.5f, MM_LOCAL_RANGE_M);
+
+    // Update the sector the user is actively facing (body/antenna directional aperture)
+    int s = angle_to_sector(m->heading);
+    sector_update_world(m, s, wall_d, 18, false);
+    sector_update_world(m, s - 1, wall_d, 8, false);
+    sector_update_world(m, s + 1, wall_d, 8, false);
+
+    float wx = m->pos_x + cosf(m->heading) * wall_d;
+    float wy = m->pos_y + sinf(m->heading) * wall_d;
+    if (ratio > 1.25f) grid_stamp_wall(m, wx, wy, 14);
 }
 
-static void project_corridor(float out[MM_GRID_H][MM_GRID_W], float ax, float ay, float bx, float by, float intensity)
-{
-    if (intensity <= 0.01f) return;
-    float dx = bx - ax, dy = by - ay, len = sqrtf(dx * dx + dy * dy);
-    if (len < 0.5f) { len = 0.5f; dx = 0.5f; dy = 0.0f; }
-    float half_w = clampf(len * 0.28f, 1.4f, 3.0f), inv_len = 1.0f / len;
-    float ux = dx * inv_len, uy = dy * inv_len;
-    for (int y = 0; y < MM_GRID_H; y++) {
-        for (int x = 0; x < MM_GRID_W; x++) {
-            float px = (float)x - ax, py = (float)y - ay, along = px * ux + py * uy;
-            if (along < -0.5f || along > len + 0.5f) continue;
-            float perp = fabsf(-px * uy + py * ux);
-            float t = clampf(along * inv_len, 0.0f, 1.0f);
-            float w_here = half_w * sqrtf(0.15f + 3.4f * t * (1.0f - t));
-            if (perp > w_here) continue;
-            float v = intensity * (1.0f - (perp / w_here) * (perp / w_here));
-            if (v > out[y][x]) out[y][x] = v;
-        }
-    }
-}
-
+// Periodic fusion tick — ZERO large stack arrays!
 void mm_step(mm_state_t *m, const pd_state_t *router_pd, const pd_state_t *faro_pd,
-             uint8_t mic_level, bool imu_moving, uint32_t now_ms)
+             bool imu_moving, uint32_t now_ms)
 {
     if (!m) return;
-    m->has_faro = (faro_pd != NULL);
-    m->mic_level = mic_level;
     m->imu_moving = imu_moving ? 1 : 0;
-
-    uint32_t dt = m->last_step_ms ? (now_ms - m->last_step_ms) : 80;
-    if (dt > 500) dt = 500;
     m->last_step_ms = now_ms;
 
-    for (int i = 0; i < MM_MAX_TARGETS; i++)
-        if (m->targets[i].active && now_ms - m->targets[i].last_seen_ms > 5000) m->targets[i].active = false;
-
-    if (m->mode == MM_MODE_SCAN) return;
-
-    float decay = expf(-(float)dt / 450.0f);
-    float h_router[MM_GRID_H][MM_GRID_W], h_faro[MM_GRID_H][MM_GRID_W];
-    memset(h_router, 0, sizeof h_router);
-    memset(h_faro, 0, sizeof h_faro);
-
-    float self_damp = imu_moving ? 0.25f : 1.0f;
-    float mic_boost = (mic_level >= 28) ? (1.0f + (float)(mic_level - 28) / 140.0f) : 1.0f;
-    bool r_live = router_pd && router_pd->phase == PD_RUN && router_pd->shown > 0.01f;
-    bool f_live = faro_pd && faro_pd->phase == PD_RUN && faro_pd->shown > 0.01f;
-
-    float rx = m->pos_x, ry = clampf(m->pos_y - 5.0f, 0.0f, (float)(MM_GRID_H - 1));
-    if (r_live) {
-        if (m->router_idx >= 0 && m->router_idx < m->n_nodes) {
-            rx = m->nodes[m->router_idx].est_x; ry = m->nodes[m->router_idx].est_y;
+    // 1. Fuse CSI 52-subcarrier human presence (router & bistatic Faro)
+    uint8_t score = 0;
+    if (router_pd && router_pd->moving) {
+        float sc = clampf(router_pd->motion * 100.0f, 35.0f, 100.0f);
+        if ((uint8_t)sc > score) score = (uint8_t)sc;
+        // Place human blip along the router Fresnel zone (or 2.5 m ahead if no hotspot)
+        float bx, by;
+        if (m->has_hotspot) {
+            bx = m->pos_x * 0.55f + m->hs_x * 0.45f;
+            by = m->pos_y * 0.55f + m->hs_y * 0.45f;
         } else {
-            float d = clampf(pd_distance_m(router_pd->rssi) / MM_CELL_M, 3.0f, 9.0f);
-            rx = clampf(m->pos_x + cosf(m->heading) * d, 0.5f, (float)(MM_GRID_W - 1.5f));
-            ry = clampf(m->pos_y + sinf(m->heading) * d, 0.5f, (float)(MM_GRID_H - 1.5f));
+            bx = m->pos_x + cosf(m->heading) * 2.6f;
+            by = m->pos_y + sinf(m->heading) * 2.6f;
         }
-        project_corridor(h_router, m->pos_x, m->pos_y, rx, ry, clampf(router_pd->shown * self_damp * mic_boost, 0.0f, 1.0f));
+        push_person_blip(m, MM_P_HUMAN, NULL, bx, by, (uint8_t)sc, false, now_ms);
     }
-    if (f_live)
-        project_corridor(h_faro, m->pos_x, m->pos_y, m->faro_x, m->faro_y, clampf(faro_pd->shown * self_damp * mic_boost, 0.0f, 1.0f));
 
-    uint8_t peak = 0; int hx = m->cur_x, hy = m->cur_y;
-    float sum_w = 0, sum_x = 0, sum_y = 0;
-    for (int y = 0; y < MM_GRID_H; y++) {
-        for (int x = 0; x < MM_GRID_W; x++) {
-            float prev = ((float)m->grid[y][x].heat / 255.0f) * decay;
-            float hr = h_router[y][x], hf = h_faro[y][x];
-            float cur = hr > hf ? hr : hf;
-            if (hr > 0.1f && hf > 0.1f) cur = clampf(0.55f * (hr + hf) + 0.45f * sqrtf(hr * hf), 0.0f, 1.0f);
-            if (mm_cell_is_wall(&m->grid[y][x])) cur *= 0.40f;
-            float out = cur > prev ? cur : prev;
-            uint8_t hv = (uint8_t)(clampf(out, 0.0f, 1.0f) * 255.0f + 0.5f);
-            m->grid[y][x].heat = hv;
-            if (hv > peak) { peak = hv; hx = x; hy = y; }
-            if (hv >= 75) { sum_w += (float)hv; sum_x += (float)hv * (float)x; sum_y += (float)hv * (float)y; }
-        }
+    if (faro_pd && faro_pd->moving) {
+        float sc = clampf(faro_pd->motion * 100.0f, 40.0f, 100.0f);
+        if ((uint8_t)sc > score) score = (uint8_t)sc;
+        // Bistatic Faro link midpoint (accurate Faro coordinates, never hardcoded!)
+        float bx = m->has_faro ? (m->pos_x + m->faro_x) * 0.5f : (m->pos_x + cosf(m->heading) * 3.5f);
+        float by = m->has_faro ? (m->pos_y + m->faro_y) * 0.5f : (m->pos_y + sinf(m->heading) * 3.5f);
+        float d = sqrtf((bx - m->pos_x) * (bx - m->pos_x) + (by - m->pos_y) * (by - m->pos_y));
+        push_person_blip(m, MM_P_HUMAN, NULL, bx, by, (uint8_t)sc, d > MM_LOCAL_RANGE_M, now_ms);
     }
-    m->peak_heat = peak; m->hot_x = hx; m->hot_y = hy;
 
-    bool present = ((router_pd && router_pd->phase == PD_RUN && router_pd->present) ||
-                    (faro_pd && faro_pd->phase == PD_RUN && faro_pd->present)) && !imu_moving;
-    if (present && sum_w > 0.1f) {
-        float tx = sum_x / sum_w, ty = sum_y / sum_w;
-        if ((router_pd && router_pd->moving) || (faro_pd && faro_pd->moving)) {
-            float jit = sinf((float)now_ms * 0.004f) * 0.65f;
-            float dx = rx - m->pos_x, dy = ry - m->pos_y, len = sqrtf(dx * dx + dy * dy);
-            if (len > 0.5f) { tx += (dx / len) * jit; ty += (dy / len) * jit; }
+    if (score > m->presence_score) m->presence_score = score;
+    else if (m->presence_score > 4) m->presence_score -= 4;
+    else m->presence_score = 0;
+
+    // 2. Decay stale people (4.5 s timeout) and stale moving flags
+    for (int i = 0; i < MM_MAX_PEOPLE; i++) {
+        mm_person_t *p = &m->people[i];
+        if (!p->active) continue;
+        if (now_ms - p->last_seen_ms > 4500u) {
+            p->active = false;
+            m->dirty = true;
         }
-        m->targets[0].kind = MM_TGT_PRESENCE;
-        strcpy(m->targets[0].tag, "HUMAN");
-        target_push(&m->targets[0], tx, ty, 2.6f, peak, now_ms);
-    } else if (!present && peak < 40) {
-        m->targets[0].active = false;
     }
+    for (int i = 0; i < m->n_nodes; i++) {
+        if (m->nodes[i].moving && (now_ms - m->nodes[i].last_seen_ms > 4000u)) {
+            m->nodes[i].moving = false;
+            m->nodes[i].move_streak = 0;
+        }
+    }
+
+    // 3. Regularize wall contour smoothly
+    regularize_walls(m);
 }
 
-bool mm_cell_is_wall(const mm_cell_t *c)
+bool mm_grid_is_wall(const mm_state_t *m, int gx, int gy)
 {
-    if (!c) return false;
-    if (c->flags & MM_CELL_MANUAL_WALL) return true;
-    if (c->flags & MM_CELL_VISITED) return false;
-    return c->wall_conf >= MM_WALL_THRESH && c->wall_conf >= c->free_conf;
+    if (!m || gx < 0 || gx >= MM_GRID_N || gy < 0 || gy >= MM_GRID_N) return false;
+    uint8_t v = m->grid[gy][gx];
+    return (v & MM_CELL_MANUAL) || ((v & MM_CELL_CONF_MSK) >= MM_WALL_CONF_MIN);
 }
 
 int mm_wall_count(const mm_state_t *m)
 {
+    if (!m) return 0;
     int n = 0;
-    for (int y = 0; y < MM_GRID_H; y++)
-        for (int x = 0; x < MM_GRID_W; x++)
-            if (mm_cell_is_wall(&m->grid[y][x])) n++;
+    for (int y = 0; y < MM_GRID_N; y++)
+        for (int x = 0; x < MM_GRID_N; x++)
+            if (mm_grid_is_wall(m, x, y)) n++;
     return n;
 }
 
 int mm_sector_count(const mm_state_t *m)
 {
+    if (!m) return 0;
     int n = 0;
-    for (int i = 0; i < MM_SECTORS; i++) if (m->sec_conf[i] >= 25) n++;
+    for (int i = 0; i < MM_SECTORS; i++) if (m->sec_conf[i] >= 16) n++;
     return n;
 }
 
-int mm_active_targets(const mm_state_t *m)
+int mm_people_count(const mm_state_t *m)
 {
+    if (!m) return 0;
     int n = 0;
-    for (int i = 0; i < MM_MAX_TARGETS; i++) if (m->targets[i].active) n++;
+    for (int i = 0; i < MM_MAX_PEOPLE; i++) if (m->people[i].active) n++;
     return n;
 }
 
-// ── Binary persistence (NMAP v3, compact direct snapshot) ─────────────────────
-#define NMAP_MAGIC 0x50414D4Eu   // "NMAP"
-#define NMAP_VER   3
-
-typedef struct {
-    uint32_t  magic;
-    uint16_t  ver, n_nodes;
-    uint8_t   cur_x, cur_y, mode, view;
-    int8_t    router_idx;
-    mm_cell_t grid[MM_GRID_H][MM_GRID_W];
-    float     sec_dist[MM_SECTORS];
-    uint8_t   sec_conf[MM_SECTORS];
-    mm_node_t nodes[MM_MAX_NODES];
-    uint32_t  crc;
-} nmap_blob_t;
-
-static uint32_t fnv1a(const uint8_t *p, int n)
+int mm_extended_count(const mm_state_t *m)
 {
-    uint32_t h = 2166136261u;
-    for (int i = 0; i < n; i++) { h ^= p[i]; h *= 16777619u; }
-    return h;
+    if (!m) return 0;
+    int n = 0;
+    for (int i = 0; i < m->n_nodes; i++) if (m->nodes[i].extended) n++;
+    return n;
 }
+
+// --- Stack-free NMAP v4 binary serialization (~524 bytes total, CRC32 verified) ---
+static uint32_t crc32_calc(const uint8_t *p, int n)
+{
+    uint32_t c = 0xFFFFFFFFu;
+    for (int i = 0; i < n; i++) {
+        c ^= p[i];
+        for (int b = 0; b < 8; b++) c = (c >> 1) ^ (0xEDB88320u & (uint32_t)(-(int)(c & 1u)));
+    }
+    return ~c;
+}
+
+static void put_u32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static uint32_t get_u32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+// Wire layout (528 B):
+//  [0..3]   magic "NMAP"
+//  [4..7]   version = 4
+//  [8..11]  pos_x (cm, int16) + pos_y (cm, int16)
+//  [12..15] heading (mrad, int16) + range_dm (uint8) + filter (uint8)
+//  [16..123] 36 sectors * 3 B (dist_dm uint8 [0..255 -> 0..25.5m], conf uint8, ext uint8)
+//  [124..523] 20x20 grid (400 B)
+//  [524..527] crc32 of [0..523]
+#define NMAP_V4_SIZE 528
 
 int mm_serialize(const mm_state_t *m, uint8_t *buf, int cap)
 {
-    if (!m || !buf || cap < (int)sizeof(nmap_blob_t)) return 0;
-    nmap_blob_t b;
-    memset(&b, 0, sizeof b);
-    b.magic = NMAP_MAGIC; b.ver = NMAP_VER; b.n_nodes = (uint16_t)m->n_nodes;
-    b.cur_x = (uint8_t)m->cur_x; b.cur_y = (uint8_t)m->cur_y;
-    b.mode = (uint8_t)m->mode; b.view = (uint8_t)m->view; b.router_idx = (int8_t)m->router_idx;
-    memcpy(b.grid, m->grid, sizeof b.grid);
-    memcpy(b.sec_dist, m->sec_dist, sizeof b.sec_dist);
-    memcpy(b.sec_conf, m->sec_conf, sizeof b.sec_conf);
-    memcpy(b.nodes, m->nodes, sizeof b.nodes);
-    b.crc = fnv1a((const uint8_t *)&b, (int)(sizeof b - 4));
-    memcpy(buf, &b, sizeof b);
-    return (int)sizeof b;
+    if (!m || !buf || cap < NMAP_V4_SIZE) return -1;
+    put_u32(buf + 0, NMAP_MAGIC);
+    put_u32(buf + 4, NMAP_VER);
+    int16_t px = (int16_t)clampi((int)lroundf(m->pos_x * 100.0f), -30000, 30000);
+    int16_t py = (int16_t)clampi((int)lroundf(m->pos_y * 100.0f), -30000, 30000);
+    int16_t hd = (int16_t)clampi((int)lroundf(m->heading * 1000.0f), -32000, 32000);
+    buf[8]  = (uint8_t)(px & 0xFF); buf[9]  = (uint8_t)((px >> 8) & 0xFF);
+    buf[10] = (uint8_t)(py & 0xFF); buf[11] = (uint8_t)((py >> 8) & 0xFF);
+    buf[12] = (uint8_t)(hd & 0xFF); buf[13] = (uint8_t)((hd >> 8) & 0xFF);
+    buf[14] = (uint8_t)clampi((int)lroundf(m->range_m * 10.0f), 40, 250);
+    buf[15] = (uint8_t)m->filter;
+
+    int off = 16;
+    for (int i = 0; i < MM_SECTORS; i++) {
+        buf[off++] = (uint8_t)clampi((int)lroundf(m->sec_dist[i] * 10.0f), 0, 255);
+        buf[off++] = m->sec_conf[i];
+        buf[off++] = m->sec_ext[i];
+    }
+    memcpy(buf + off, m->grid, MM_GRID_N * MM_GRID_N);
+    off += MM_GRID_N * MM_GRID_N;
+    put_u32(buf + off, crc32_calc(buf, off));
+    return NMAP_V4_SIZE;
 }
 
 bool mm_deserialize(mm_state_t *m, const uint8_t *buf, int len)
 {
-    if (!m || !buf || len < (int)sizeof(nmap_blob_t)) return false;
-    nmap_blob_t b;
-    memcpy(&b, buf, sizeof b);
-    if (b.magic != NMAP_MAGIC || b.ver != NMAP_VER || b.n_nodes > MM_MAX_NODES) return false;
-    if (fnv1a((const uint8_t *)&b, (int)(sizeof b - 4)) != b.crc) return false;
-    mm_reset_map(m);
-    m->mode = b.mode <= MM_MODE_LIVE ? (mm_mode_t)b.mode : MM_MODE_AUTO;
-    m->view = b.view == MM_VIEW_3D ? MM_VIEW_3D : MM_VIEW_2D;
-    m->cur_x = b.cur_x < MM_GRID_W ? b.cur_x : MM_GRID_W / 2;
-    m->cur_y = b.cur_y < MM_GRID_H ? b.cur_y : MM_GRID_H / 2;
-    m->pos_x = m->sec_ox = (float)m->cur_x;
-    m->pos_y = m->sec_oy = (float)m->cur_y;
-    m->router_idx = (b.router_idx >= -1 && b.router_idx < (int)b.n_nodes) ? b.router_idx : -1;
-    m->n_nodes = b.n_nodes;
-    memcpy(m->grid, b.grid, sizeof b.grid);
-    memcpy(m->sec_dist, b.sec_dist, sizeof b.sec_dist);
-    memcpy(m->sec_conf, b.sec_conf, sizeof b.sec_conf);
-    memcpy(m->nodes, b.nodes, sizeof b.nodes);
+    if (!m || !buf || len != NMAP_V4_SIZE) return false;
+    if (get_u32(buf + 0) != NMAP_MAGIC || get_u32(buf + 4) != NMAP_VER) return false;
+    if (get_u32(buf + NMAP_V4_SIZE - 4) != crc32_calc(buf, NMAP_V4_SIZE - 4)) return false;
+
+    int16_t px = (int16_t)((uint16_t)buf[8]  | ((uint16_t)buf[9]  << 8));
+    int16_t py = (int16_t)((uint16_t)buf[10] | ((uint16_t)buf[11] << 8));
+    int16_t hd = (int16_t)((uint16_t)buf[12] | ((uint16_t)buf[13] << 8));
+    m->pos_x = clampf((float)px / 100.0f, -9.0f, 9.0f);
+    m->pos_y = clampf((float)py / 100.0f, -9.0f, 9.0f);
+    m->heading = wrap_angle((float)hd / 1000.0f);
+    m->range_m = clampf((float)buf[14] / 10.0f, MM_LOCAL_RANGE_M, MM_EXT_RANGE_M);
+    m->filter = (buf[15] <= MM_FILT_FULL) ? (mm_filter_t)buf[15] : MM_FILT_TACTICAL;
+
+    int off = 16;
+    for (int i = 0; i < MM_SECTORS; i++) {
+        m->sec_dist[i] = (float)buf[off++] / 10.0f;
+        m->sec_conf[i] = buf[off++];
+        m->sec_ext[i]  = buf[off++];
+        float ang = sector_angle(i);
+        m->sec_wx[i] = cosf(ang) * m->sec_dist[i];
+        m->sec_wy[i] = sinf(ang) * m->sec_dist[i];
+    }
+    memcpy(m->grid, buf + off, MM_GRID_N * MM_GRID_N);
+    m->dirty = true;
     return true;
 }

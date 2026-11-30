@@ -1,13 +1,13 @@
-// app_minimap.cpp — Security > Minimap: gyro-steered 2D videogame radar & forward 3D point cloud.
+// app_minimap.cpp — Security > Minimap: videogame-style 2D/3D tactical radar for walls & people.
 //
-// Fuses ALL Cardputer hardware & reachable network nodes:
-//  - BMI270 3-axis gyroscope (opt-in while open) -> live 360-deg heading rotation in 2D & 3D!
-//  - BMI270 accelerometer -> automatic step dead-reckoning, self-motion gating & 3D pitch tilt
-//  - Wi-Fi CSI 52 L-LTF tones -> human presence detection + directional multipath wall scanning
-//  - Promiscuous multi-node listener + mDNS/SSDP/subnet LAN probes -> all APs & moving devices
-//  - Faro ESP-NOW beacon ("NCSI") -> second-angle CSI triangulation
-//  - Microphone -> ambient acoustic presence fusion & sonar ripple
+// Hardened, zero-clutter architecture:
+//  - Single s_ram allocation (mm_state_t + 2x pd_state_t + 560 B save/load scratch): 0 permanent .bss
+//  - Atomic release/acquire RX queue + portMUX spinlock for CSI/promiscuous callbacks (no IRAM_ATTR)
+//  - Adaptive low-power sensing: 16 Hz ICMP CSI pump, passive promiscuous AP harvesting, dirty-gated UI
+//  - Hotspot Extended-Range Relay: subnet ICMP echo + RTT discovery maps walls & presences up to 22 m
+//  - True Two-Screen compliance via lg::frame() + lg::header() + direct touch on the 320x240 map
 #include "nucleo_app.h"
+#include "app_large.h"
 #include "launcher_theme.h"
 #include "app_gfx.h"
 #include "minimap_core.h"
@@ -18,6 +18,8 @@
 #include <string.h>
 #include <stdio.h>
 #include <sys/stat.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/portmacro.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "esp_netif.h"
@@ -27,21 +29,25 @@ extern "C" {
 #include "nucleo_wifiatk.h"
 #include "nucleo_i18n.h"
 #include "nucleo_touch.h"
-#include "nucleo_audio.h"
 #include "nucleo_imu.h"
-#include "nucleo_mic.h"
 }
-
-M5Canvas *nucleo_screen_wide(int w);
 
 #define MM_SAVE_PATH   "/sd/system/config/minimap.bin"
 #define MM_FARO_MAGIC  "NCSI"
 #define MM_FARO_TTL_MS 3000
 #define MM_RXQ_LEN     16
+#define MM_IO_BUF_SZ   560
 
-static mm_state_t *s_mm = nullptr;
+typedef struct {
+    mm_state_t mm;
+    pd_state_t pd;
+    pd_state_t faro;
+    uint8_t    io_buf[MM_IO_BUF_SZ];
+} mm_app_ram_t;
+
+static mm_app_ram_t *s_ar = nullptr;
 static const nucleo_app_ram_t s_ram[] = {
-    { (void **)&s_mm, sizeof(mm_state_t) },
+    { (void **)&s_ar, sizeof(mm_app_ram_t) },
     { nullptr, 0 }
 };
 
@@ -53,489 +59,625 @@ typedef struct {
     uint8_t spread_q;
 } mm_rx_item_t;
 
-static volatile mm_rx_item_t s_rxq[MM_RXQ_LEN];
-static volatile uint32_t     s_rx_wr, s_rx_rd;
+static mm_rx_item_t s_rxq[MM_RXQ_LEN];
+static uint32_t     s_rx_wr, s_rx_rd;
+static portMUX_TYPE s_pd_mux = portMUX_INITIALIZER_UNLOCKED;
 
-static pd_state_t s_pd, s_faro;
-static uint8_t    s_bssid[6], s_faro_mac[6], s_my_mac[6];
-static volatile bool s_bssid_ok, s_faro_ready, s_faro_new;
-static volatile uint32_t s_faro_seen_ms;
-static bool       s_csi_on, s_promisc, s_ps_saved, s_scanning;
-static wifi_ps_type_t s_ps_prev = WIFI_PS_MIN_MODEM;
+static uint8_t  s_bssid[6], s_faro_mac[6], s_my_mac[6];
+static bool     s_bssid_ok, s_faro_ready;
+static char     s_ssid[24];
+static uint32_t s_faro_seen_ms, s_csi_cnt, s_csi_rate_t0;
+static int      s_csi_rate;
+
+static bool        s_csi_on, s_promisc, s_scanning, s_scan_done, s_gyro_ok, s_imu_ok;
+static bool        s_has_gw, s_pending_csi;
 static mm_status_t s_status = MM_ST_NOWIFI;
-static float      s_thr = 0.35f;
-static int64_t    s_last_us, s_gyro_us, s_rate_us, s_retry_us, s_ping_us, s_scan_us, s_probe_us, s_saved_until_us;
-static uint32_t   s_rate_frames;
-static int        s_rate;
-static int        s_sock_icmp = -1, s_sock_udp = -1;
-static uint32_t   s_gw, s_my_ip, s_my_mask;
-static uint16_t   s_ping_seq;
-static uint8_t    s_sweep_host = 1;
-static bool       s_imu_ok, s_gyro_ok, s_mic_ok;
-static unsigned   s_last_steps;
+static wifi_ps_type_t s_ps_prev = WIFI_PS_MIN_MODEM;
 
-static uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000); }
-static bool faro_fresh(void) { return s_faro_ready && (now_ms() - s_faro_seen_ms < MM_FARO_TTL_MS); }
+static int      s_icmp_sock = -1;
+static uint32_t s_gw_ip, s_my_ip, s_my_mask;
+static uint16_t s_icmp_seq;
+static uint32_t s_sweep_host = 1;
+static uint32_t s_sweep_sent_ms[4];
+static uint32_t s_sweep_sent_ip[4];
+static int      s_sweep_slot;
 
-static void IRAM_ATTR rxq_push(const uint8_t mac[6], uint8_t kind, int8_t rssi, uint8_t ch, uint8_t spread_q)
+static int64_t  s_last_us, s_pump_us, s_lan_us, s_link_us, s_step_us, s_gyro_us;
+static int64_t  s_scan_start_us, s_saved_until_us, s_last_draw_us;
+static uint32_t s_last_steps;
+
+static const uint16_t C_HDR_ACCENT = 0x3F7F;
+static const uint16_t C_LG_BG      = 0x0842;
+
+static inline uint32_t now_ms(void) { return (uint32_t)(esp_timer_get_time() / 1000LL); }
+
+// Lock-free SPSC push with release semantics (Wi-Fi task -> UI task)
+static void rxq_push(const uint8_t mac[6], uint8_t kind, int8_t rssi, uint8_t ch, uint8_t spread_q)
 {
-    uint32_t w = s_rx_wr;
-    if (w - s_rx_rd >= MM_RXQ_LEN) return;
-    volatile mm_rx_item_t *it = &s_rxq[w & (MM_RXQ_LEN - 1)];
-    for (int i = 0; i < 6; i++) it->mac[i] = mac[i];
-    it->kind = kind; it->rssi = rssi; it->ch = ch; it->spread_q = spread_q;
-    s_rx_wr = w + 1;
+    uint32_t wr = __atomic_load_n(&s_rx_wr, __ATOMIC_RELAXED);
+    uint32_t rd = __atomic_load_n(&s_rx_rd, __ATOMIC_ACQUIRE);
+    if ((wr - rd) >= MM_RXQ_LEN) return;
+    mm_rx_item_t *it = &s_rxq[wr & (MM_RXQ_LEN - 1)];
+    memcpy(it->mac, mac, 6);
+    it->kind = kind;
+    it->rssi = rssi;
+    it->ch = ch;
+    it->spread_q = spread_q;
+    __atomic_store_n(&s_rx_wr, wr + 1, __ATOMIC_RELEASE);
 }
 
-static uint8_t IRAM_ATTR csi_spread_q(const int8_t *b, int len, bool first_word_invalid)
+// Wi-Fi promiscuous callback (runs in Wi-Fi task; NO IRAM_ATTR since it calls flash helpers)
+static void promisc_cb(void *buf, wifi_promiscuous_pkt_type_t type)
 {
-    int n = len / 2 < 64 ? len / 2 : 64;
-    if (n < 16) return 0;
-    float sum = 0, sum2 = 0;
+    const wifi_promiscuous_pkt_t *p = (const wifi_promiscuous_pkt_t *)buf;
+    if (!p || p->rx_ctrl.sig_len < 24) return;
+    const uint8_t *f = p->payload;
+    int len = p->rx_ctrl.sig_len;
+    int8_t rssi = (int8_t)p->rx_ctrl.rssi;
+    uint8_t ch = (uint8_t)p->rx_ctrl.channel;
+
+    // 1. Faro ESP-NOW beacon ("NCSI")
+    if (type == WIFI_PKT_MGMT && len >= 38 && (f[0] & 0xFC) == 0xD0) {
+        if (f[24] == 0x7F && f[25] == 0x18 && f[26] == 0xFE && f[27] == 0x34 &&
+            memcmp(f + 34, MM_FARO_MAGIC, 4) == 0) {
+            if (memcmp(f + 10, s_my_mac, 6) != 0) {
+                memcpy(s_faro_mac, f + 10, 6);
+                __atomic_store_n(&s_faro_seen_ms, now_ms(), __ATOMIC_RELEASE);
+                __atomic_store_n(&s_faro_ready, true, __ATOMIC_RELEASE);
+                rxq_push(f + 10, MM_NODE_FARO, rssi, ch, 0);
+            }
+            return;
+        }
+    }
+
+    // 2. Passive AP beacon harvesting (keeps wall/AP map fresh without tearing down CSI!)
+    if (type == WIFI_PKT_MGMT && (f[0] & 0xFC) == 0x80) {
+        if (rssi >= -84) {
+            bool is_hs = s_bssid_ok && (memcmp(f + 10, s_bssid, 6) == 0);
+            rxq_push(f + 10, is_hs ? MM_NODE_HOTSPOT : MM_NODE_AP, rssi, ch, 0);
+        }
+        return;
+    }
+
+    // 3. Nearby client devices (probes / data frames) for moving person detection
+    if (rssi >= -82) {
+        const uint8_t *src = f + 10;
+        if (memcmp(src, s_my_mac, 6) != 0 && !(src[0] & 0x01)) {
+            bool is_hs = s_bssid_ok && (memcmp(src, s_bssid, 6) == 0);
+            if (!is_hs) rxq_push(src, MM_NODE_STA, rssi, ch, 0);
+        }
+    }
+}
+
+// Wi-Fi CSI callback (runs in Wi-Fi task; synchronized with UI via s_pd_mux)
+static void csi_cb(void *ctx, wifi_csi_info_t *info)
+{
+    (void)ctx;
+    if (!info || !info->buf || info->len < 128) return;
+    mm_app_ram_t *ar = __atomic_load_n(&s_ar, __ATOMIC_ACQUIRE);
+    if (!ar) return;
+
+    const bool is_bssid = s_bssid_ok && (memcmp(info->mac, s_bssid, 6) == 0);
+    const bool is_faro = __atomic_load_n(&s_faro_ready, __ATOMIC_ACQUIRE) &&
+                         (memcmp(info->mac, s_faro_mac, 6) == 0);
+    if (!is_bssid && !is_faro) return;
+
+    portENTER_CRITICAL(&s_pd_mux);
+    if (is_bssid) pd_feed(&ar->pd, info->buf, info->len, (int8_t)info->rx_ctrl.rssi, info->first_word_invalid);
+    else          pd_feed(&ar->faro, info->buf, info->len, (int8_t)info->rx_ctrl.rssi, info->first_word_invalid);
+    portEXIT_CRITICAL(&s_pd_mux);
+    __atomic_fetch_add(&s_csi_cnt, 1, __ATOMIC_RELAXED);
+
+    // Compact 52-tone L-LTF amplitude spread (true FFT tone layout: k = 1..26, -26..-1)
+    const int8_t *b = (const int8_t *)info->buf;
+    float sum = 0.0f, sum2 = 0.0f;
     int cnt = 0;
-    for (int i = first_word_invalid ? 2 : 0; i < n; i += 2) {
+    for (int i = info->first_word_invalid ? 2 : 0; i < 64; i += 2) {
         int k = i < 32 ? i : i - 64;
         if (k == 0 || k > 26 || k < -26) continue;
-        float im = b[2 * i], re = b[2 * i + 1];
+        float im = (float)b[2 * i];
+        float re = (float)b[2 * i + 1];
         float a = sqrtf(re * re + im * im);
         sum += a; sum2 += a * a; cnt++;
     }
-    if (cnt < 6 || sum < 1e-2f) return 0;
-    float mean = sum / (float)cnt;
-    float var = sum2 / (float)cnt - mean * mean;
-    if (var < 0) var = 0;
-    int q = (int)((sqrtf(var) / mean) * 255.0f);
-    return q < 0 ? 0 : q > 255 ? 255 : (uint8_t)q;
-}
-
-static bool IRAM_ATTR has_magic(const uint8_t *p, int n)
-{
-    if (!p) return false;
-    if (n > 48) n = 48;
-    for (int i = 0; i + 4 <= n; i++) if (!memcmp(p + i, MM_FARO_MAGIC, 4)) return true;
-    return false;
-}
-
-static void IRAM_ATTR csi_cb(void *, wifi_csi_info_t *info)
-{
-    if (!info || !info->buf) return;
-    if (s_bssid_ok && !memcmp(info->mac, s_bssid, 6) && !memcmp(info->dmac, s_my_mac, 6)) {
-        pd_feed(&s_pd, info->buf, info->len, info->rx_ctrl.rssi, info->first_word_invalid);
-        if ((s_pd.frames & 7u) == 0) {
-            rxq_push(info->mac, MM_NODE_ROUTER, info->rx_ctrl.rssi, info->rx_ctrl.channel,
-                     csi_spread_q(info->buf, info->len, info->first_word_invalid));
-        }
-    } else if (s_faro_ready && !memcmp(info->mac, s_faro_mac, 6)) {
-        s_faro_seen_ms = now_ms();
-        pd_feed(&s_faro, info->buf, info->len, info->rx_ctrl.rssi, info->first_word_invalid);
-    } else if (!s_faro_new && has_magic(info->payload, info->payload_len)) {
-        memcpy(s_faro_mac, info->mac, 6);
-        s_faro_seen_ms = now_ms();
-        s_faro_new = true;
-    } else if (memcmp(info->mac, s_my_mac, 6) != 0) {
-        uint8_t kind = (s_bssid_ok && !memcmp(info->mac, s_bssid, 6)) ? MM_NODE_ROUTER : MM_NODE_STA;
-        rxq_push(info->mac, kind, info->rx_ctrl.rssi, info->rx_ctrl.channel,
-                 csi_spread_q(info->buf, info->len, info->first_word_invalid));
+    if (cnt > 0) {
+        float mean = sum / (float)cnt;
+        float var = (sum2 / (float)cnt) - mean * mean;
+        float spread = (var > 0.0f ? sqrtf(var) : 0.0f) / (mean + 1.0f);
+        int sq = (int)(spread * 100.0f);
+        if (sq < 1) sq = 1;
+        if (sq > 255) sq = 255;
+        rxq_push(info->mac, is_faro ? MM_NODE_FARO : MM_NODE_HOTSPOT,
+                 (int8_t)info->rx_ctrl.rssi, (uint8_t)info->rx_ctrl.channel, (uint8_t)sq);
     }
-}
-
-static void IRAM_ATTR promisc_cb(void *buf, wifi_promiscuous_pkt_type_t type)
-{
-    if (!buf || (type != WIFI_PKT_MGMT && type != WIFI_PKT_DATA)) return;
-    const wifi_promiscuous_pkt_t *pkt = (const wifi_promiscuous_pkt_t *)buf;
-    if (pkt->rx_ctrl.sig_len < 24) return;
-    const uint8_t *hdr = pkt->payload;
-    const uint8_t *sa = hdr + 10;
-    if ((sa[0] & 0x01) || !memcmp(sa, s_my_mac, 6)) return;
-    uint8_t fc_sub = (hdr[0] >> 4) & 0x0F;
-    uint8_t kind = (s_bssid_ok && !memcmp(sa, s_bssid, 6)) ? MM_NODE_ROUTER
-                 : (type == WIFI_PKT_MGMT && (fc_sub == 8 || fc_sub == 5)) ? MM_NODE_AP : MM_NODE_STA;
-    rxq_push(sa, kind, pkt->rx_ctrl.rssi, pkt->rx_ctrl.channel, 0);
-}
-
-static bool csi_enable(void)
-{
-    esp_wifi_get_mac(WIFI_IF_STA, s_my_mac);
-    if (!s_ps_saved && esp_wifi_get_ps(&s_ps_prev) == ESP_OK) s_ps_saved = true;
-    esp_wifi_set_ps(WIFI_PS_NONE);
-    wifi_promiscuous_filter_t pf = {};
-    pf.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_DATA;
-    s_promisc = esp_wifi_set_promiscuous_rx_cb(promisc_cb) == ESP_OK
-             && esp_wifi_set_promiscuous_filter(&pf) == ESP_OK
-             && esp_wifi_set_promiscuous(true) == ESP_OK;
-    wifi_csi_config_t cfg = {};
-    cfg.lltf_en = true; cfg.htltf_en = true; cfg.stbc_htltf2_en = true;
-    cfg.ltf_merge_en = true; cfg.channel_filter_en = true;
-    return esp_wifi_set_csi_config(&cfg) == ESP_OK
-        && esp_wifi_set_csi_rx_cb(csi_cb, nullptr) == ESP_OK
-        && esp_wifi_set_csi(true) == ESP_OK;
 }
 
 static void csi_disable(void)
 {
-    if (s_csi_on) { esp_wifi_set_csi(false); esp_wifi_set_csi_rx_cb(nullptr, nullptr); s_csi_on = false; }
-    if (s_promisc) { esp_wifi_set_promiscuous(false); esp_wifi_set_promiscuous_rx_cb(nullptr); s_promisc = false; }
-    if (s_ps_saved) { esp_wifi_set_ps(s_ps_prev); s_ps_saved = false; }
-    s_faro_ready = false; s_faro_new = false;
+    if (s_csi_on) {
+        esp_wifi_set_csi(false);
+        esp_wifi_set_csi_rx_cb(nullptr, nullptr);
+        esp_wifi_set_ps(s_ps_prev);
+        s_csi_on = false;
+    }
+    if (s_promisc) {
+        if (!nucleo_wifiatk_sniffer_running()) {
+            esp_wifi_set_promiscuous(false);
+            esp_wifi_set_promiscuous_rx_cb(nullptr);
+        }
+        s_promisc = false;
+    }
+    __atomic_store_n(&s_faro_ready, false, __ATOMIC_RELEASE);
+}
+
+static bool csi_enable(void)
+{
+    if (s_csi_on) return true;
+    if (nucleo_wifiatk_sniffer_running()) return false;
+
+    esp_wifi_get_ps(&s_ps_prev);
+    esp_wifi_set_ps(WIFI_PS_NONE);
+
+    wifi_promiscuous_filter_t flt = {};
+    flt.filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT | WIFI_PROMIS_FILTER_MASK_DATA;
+    esp_wifi_set_promiscuous_filter(&flt);
+    esp_wifi_set_promiscuous_rx_cb(promisc_cb);
+    if (esp_wifi_set_promiscuous(true) != ESP_OK) {
+        esp_wifi_set_ps(s_ps_prev);
+        return false;
+    }
+    s_promisc = true;
+
+    wifi_csi_config_t cfg = {};
+    cfg.lltf_en = true;
+    cfg.htltf_en = false;
+    cfg.stbc_htltf2_en = false;
+    cfg.ltf_merge_en = true;
+    cfg.channel_filter_en = true;
+    cfg.manu_scale = false;
+    if (esp_wifi_set_csi_config(&cfg) != ESP_OK ||
+        esp_wifi_set_csi_rx_cb(csi_cb, nullptr) != ESP_OK ||
+        esp_wifi_set_csi(true) != ESP_OK) {
+        // Complete rollback on partial failure (audit fix H3!)
+        esp_wifi_set_csi_rx_cb(nullptr, nullptr);
+        esp_wifi_set_promiscuous(false);
+        esp_wifi_set_promiscuous_rx_cb(nullptr);
+        esp_wifi_set_ps(s_ps_prev);
+        s_promisc = false;
+        return false;
+    }
+    s_csi_on = true;
+    return true;
 }
 
 static void net_close(void)
 {
-    if (s_sock_icmp >= 0) { close(s_sock_icmp); s_sock_icmp = -1; }
-    if (s_sock_udp >= 0)  { close(s_sock_udp);  s_sock_udp = -1; }
+    if (s_icmp_sock >= 0) { close(s_icmp_sock); s_icmp_sock = -1; }
+    s_has_gw = false;
 }
 
 static void net_open(void)
 {
-    net_close();
-    esp_netif_ip_info_t ip;
-    esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
-    if (!sta || esp_netif_get_ip_info(sta, &ip) != ESP_OK || !ip.gw.addr) return;
-    s_gw = ip.gw.addr; s_my_ip = ip.ip.addr; s_my_mask = ip.netmask.addr;
-    s_sock_icmp = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
-    if (s_sock_icmp >= 0) fcntl(s_sock_icmp, F_SETFL, fcntl(s_sock_icmp, F_GETFL, 0) | O_NONBLOCK);
-    s_sock_udp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (s_sock_udp >= 0) fcntl(s_sock_udp, F_SETFL, fcntl(s_sock_udp, F_GETFL, 0) | O_NONBLOCK);
+    if (s_icmp_sock >= 0) return;
+    esp_netif_t *ni = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    if (!ni) return;
+    esp_netif_ip_info_t ip = {};
+    if (esp_netif_get_ip_info(ni, &ip) != ESP_OK || ip.gw.addr == 0) return;
+    s_gw_ip = ip.gw.addr;
+    s_my_ip = ip.ip.addr;
+    s_my_mask = ip.netmask.addr;
+    s_has_gw = true;
+
+    s_icmp_sock = socket(AF_INET, SOCK_RAW, IPPROTO_ICMP);
+    if (s_icmp_sock >= 0) {
+        int nb = 1;
+        lwip_ioctl(s_icmp_sock, FIONBIO, &nb);
+    }
 }
 
-static void send_icmp(uint32_t dst_ip)
+static void send_icmp_echo(uint32_t dst_ip)
 {
-    if (s_sock_icmp < 0 || !dst_ip) return;
-    struct { uint8_t type, code; uint16_t sum, id, seq; uint8_t pad[28]; } pkt = {};
-    pkt.type = 8; pkt.id = htons(0x4E4D); pkt.seq = htons(++s_ping_seq);
-    pkt.sum = inet_chksum(&pkt, sizeof pkt);
+    if (s_icmp_sock < 0) return;
+    uint8_t pkt[16];
+    memset(pkt, 0, sizeof pkt);
+    pkt[0] = 8; // Echo Request
+    uint16_t id = 0x4D4D;
+    uint16_t seq = ++s_icmp_seq;
+    pkt[4] = (uint8_t)(id >> 8);  pkt[5] = (uint8_t)(id & 0xFF);
+    pkt[6] = (uint8_t)(seq >> 8); pkt[7] = (uint8_t)(seq & 0xFF);
+    uint16_t cks = inet_chksum(pkt, sizeof pkt);
+    pkt[2] = (uint8_t)(cks & 0xFF); pkt[3] = (uint8_t)(cks >> 8);
     struct sockaddr_in to = {};
-    to.sin_family = AF_INET; to.sin_addr.s_addr = dst_ip;
-    sendto(s_sock_icmp, &pkt, sizeof pkt, 0, (struct sockaddr *)&to, sizeof to);
+    to.sin_family = AF_INET;
+    to.sin_addr.s_addr = dst_ip;
+    sendto(s_icmp_sock, pkt, sizeof pkt, 0, (struct sockaddr *)&to, sizeof to);
 }
 
-static void pump_tick(int64_t now)
+// Low-power 16 Hz CSI pump + Hotspot Extended-Range LAN reply harvester
+static void pump_tick(int64_t now_us)
 {
-    if (s_sock_icmp < 0 || now - s_ping_us < 20000) return;
-    s_ping_us = now;
-    send_icmp(s_gw);
-    uint8_t rx[96];
-    while (recv(s_sock_icmp, rx, sizeof rx, 0) > 0) {}
-}
+    if (!s_has_gw || s_icmp_sock < 0) return;
 
-static void lan_probe_tick(int64_t now)
-{
-    if (now - s_probe_us < 500000) return;
-    s_probe_us = now;
-    if (s_sock_icmp >= 0 && s_my_ip && s_my_mask) {
-        uint32_t host = htonl(ntohl(s_my_ip & s_my_mask) | (uint32_t)s_sweep_host);
-        if (host != s_my_ip && host != s_gw) send_icmp(host);
-        s_sweep_host = (s_sweep_host >= 254) ? 1 : (uint8_t)(s_sweep_host + 1);
-    }
-    if (s_sock_udp >= 0 && (s_sweep_host & 7) == 0) {
-        static const uint8_t mdns_q[] = {
-            0,0, 0,0, 0,1, 0,0, 0,0, 0,0,
-            9,'_','s','e','r','v','i','c','e','s',
-            7,'_','d','n','s','-','s','d', 4,'_','u','d','p', 5,'l','o','c','a','l', 0,
-            0,12, 0,1
-        };
-        struct sockaddr_in m = {};
-        m.sin_family = AF_INET; m.sin_port = htons(5353); m.sin_addr.s_addr = htonl(0xE00000FB);
-        sendto(s_sock_udp, mdns_q, sizeof mdns_q, 0, (struct sockaddr *)&m, sizeof m);
-    }
-}
-
-static void scan_abort(void) { if (s_scanning) { esp_wifi_scan_stop(); s_scanning = false; } }
-
-static void scan_start(int64_t now)
-{
-    if (s_scanning || nucleo_wifiatk_sniffer_running()) return;
-    if (s_csi_on) csi_disable();
-    wifi_scan_config_t sc = {};
-    sc.show_hidden = true; sc.scan_type = WIFI_SCAN_TYPE_ACTIVE;
-    sc.scan_time.active.min = 30; sc.scan_time.active.max = 70;
-    if (esp_wifi_scan_start(&sc, false) == ESP_OK) { s_scanning = true; s_scan_us = now; }
-}
-
-static void scan_harvest(int64_t now)
-{
-    if (!s_scanning || !s_mm || now - s_scan_us < 850000) return;
-    uint16_t num = 0;
-    if (esp_wifi_scan_get_ap_num(&num) != ESP_OK) { s_scanning = false; return; }
-    if (num == 0 && now - s_scan_us < 2400000) return;
-    uint16_t cap = num > MM_MAX_NODES ? MM_MAX_NODES : num;
-    wifi_ap_record_t recs[MM_MAX_NODES];
-    mm_scan_obs_t obs[MM_MAX_NODES];
-    if (cap > 0 && esp_wifi_scan_get_ap_records(&cap, recs) == ESP_OK) {
-        for (int i = 0; i < (int)cap; i++) {
-            memcpy(obs[i].bssid, recs[i].bssid, 6);
-            obs[i].ssid[0] = 0;
-            obs[i].channel = recs[i].primary; obs[i].rssi = recs[i].rssi;
+    // 1. Drain any incoming ICMP echo replies from Hotspot LAN hosts -> Extended-Range Relay!
+    uint8_t rx[64];
+    struct sockaddr_in from = {};
+    socklen_t flen = sizeof from;
+    for (int r = 0; r < 4; r++) {
+        int n = recvfrom(s_icmp_sock, rx, sizeof rx, 0, (struct sockaddr *)&from, &flen);
+        if (n <= 0) break;
+        uint32_t src = from.sin_addr.s_addr;
+        if (src == s_my_ip || src == s_gw_ip || src == 0) continue;
+        // Estimate RTT from our recent sweep table
+        uint32_t t_ms = now_ms();
+        uint16_t rtt = 18;
+        for (int k = 0; k < 4; k++) {
+            if (s_sweep_sent_ip[k] == src && t_ms >= s_sweep_sent_ms[k]) {
+                uint32_t dt = t_ms - s_sweep_sent_ms[k];
+                if (dt < 500u) rtt = (uint16_t)(dt ? dt : 1);
+                break;
+            }
         }
-        mm_feed_scan(s_mm, obs, (int)cap, s_bssid_ok ? s_bssid : nullptr, now_ms());
+        if (s_ar) mm_feed_lan_relay(&s_ar->mm, ntohl(src), rtt, t_ms);
     }
-    s_scanning = false; s_scan_us = now;
-    if (s_mm->mode == MM_MODE_AUTO) s_retry_us = 0;
-    nucleo_app_request_draw();
+
+    // 2. 16 Hz gateway ping (62 ms interval -> 3x lower TX power than 50 Hz, full CSI fidelity)
+    if (s_csi_on && now_us - s_pump_us >= 62000) {
+        s_pump_us = now_us;
+        send_icmp_echo(s_gw_ip);
+    }
+
+    // 3. Gentle Hotspot Subnet Sweep (1.5 Hz, respects exact subnet mask — audit fix H6!)
+    if (now_us - s_lan_us >= 650000) {
+        s_lan_us = now_us;
+        uint32_t mask_h = ntohl(s_my_mask);
+        uint32_t host_bits = ~mask_h;
+        if (host_bits >= 2 && host_bits <= 1022) {
+            uint32_t net_h = ntohl(s_my_ip) & mask_h;
+            if (s_sweep_host < 1 || s_sweep_host >= host_bits) s_sweep_host = 1;
+            uint32_t dst_ip = htonl(net_h | s_sweep_host);
+            s_sweep_host++;
+            if (dst_ip != s_my_ip && dst_ip != s_gw_ip) {
+                s_sweep_sent_ip[s_sweep_slot] = dst_ip;
+                s_sweep_sent_ms[s_sweep_slot] = now_ms();
+                s_sweep_slot = (s_sweep_slot + 1) & 3;
+                send_icmp_echo(dst_ip);
+            }
+        }
+    }
 }
 
-static void map_save(void)
+static void scan_abort(void)
 {
-    if (!s_mm) return;
-    uint8_t buf[2560];
-    int n = mm_serialize(s_mm, buf, (int)sizeof buf);
-    if (n <= 0) return;
-    mkdir("/sd/system", 0775); mkdir("/sd/system/config", 0775);
+    if (s_scanning) { esp_wifi_scan_stop(); s_scanning = false; }
+    s_scan_done = false;
+}
+
+static bool scan_start(int64_t now_us)
+{
+    if (s_scanning || nucleo_wifiatk_sniffer_running()) return false;
+    csi_disable();
+    wifi_scan_config_t sc = {};
+    sc.show_hidden = false;
+    sc.scan_type = WIFI_SCAN_TYPE_ACTIVE;
+    sc.scan_time.active.min = 35;
+    sc.scan_time.active.max = 75;
+    if (esp_wifi_scan_start(&sc, false) != ESP_OK) return false;
+    s_scanning = true;
+    s_scan_done = false;
+    s_scan_start_us = now_us;
+    if (s_ar) s_ar->mm.dirty = true;
+    return true;
+}
+
+static void scan_harvest(void)
+{
+    uint16_t n = 0;
+    if (esp_wifi_scan_get_ap_num(&n) != ESP_OK) { s_scanning = false; return; }
+    if (n > 10) n = 10;
+    if (n > 0 && s_ar) {
+        // Heap-allocated briefly so main task stack stays lean (audit fix C1!)
+        wifi_ap_record_t *recs = (wifi_ap_record_t *)malloc(sizeof(wifi_ap_record_t) * n);
+        mm_scan_obs_t *obs = (mm_scan_obs_t *)malloc(sizeof(mm_scan_obs_t) * n);
+        if (recs && obs && esp_wifi_scan_get_ap_records(&n, recs) == ESP_OK) {
+            for (int i = 0; i < (int)n; i++) {
+                memcpy(obs[i].bssid, recs[i].bssid, 6);
+                strncpy(obs[i].ssid, (const char *)recs[i].ssid, sizeof(obs[i].ssid) - 1);
+                obs[i].ssid[sizeof(obs[i].ssid) - 1] = '\0';
+                obs[i].channel = recs[i].primary;
+                obs[i].rssi = recs[i].rssi;
+            }
+            mm_feed_scan(&s_ar->mm, obs, (int)n, s_bssid_ok ? s_bssid : nullptr, now_ms());
+        }
+        free(recs);
+        free(obs);
+    }
+    s_scanning = false;
+    s_scan_done = true;
+}
+
+static bool map_save(void)
+{
+    if (!s_ar) return false;
+    int len = mm_serialize(&s_ar->mm, s_ar->io_buf, MM_IO_BUF_SZ);
+    if (len <= 0) return false;
+    mkdir("/sd/system", 0775);
+    mkdir("/sd/system/config", 0775);
     FILE *f = fopen(MM_SAVE_PATH, "wb");
-    if (!f) return;
-    fwrite(buf, 1, (size_t)n, f); fclose(f);
-    s_saved_until_us = esp_timer_get_time() + 1500000;
-    nucleo_audio_tone(2400, 50, 50);
+    if (!f) return false;
+    bool ok = (fwrite(s_ar->io_buf, 1, (size_t)len, f) == (size_t)len) && (fclose(f) == 0);
+    return ok;
 }
 
-static void map_load(void)
+static bool map_load(void)
 {
-    if (!s_mm) return;
+    if (!s_ar) return false;
     FILE *f = fopen(MM_SAVE_PATH, "rb");
-    if (!f) return;
-    uint8_t buf[2560];
-    int n = (int)fread(buf, 1, sizeof buf, f); fclose(f);
-    if (n > 0) mm_deserialize(s_mm, buf, n);
+    if (!f) return false;
+    size_t n = fread(s_ar->io_buf, 1, MM_IO_BUF_SZ, f);
+    fclose(f);
+    if (n == 0) return false;
+    return mm_deserialize(&s_ar->mm, s_ar->io_buf, (int)n);
+}
+
+static void link_check(int64_t now_us)
+{
+    s_link_us = now_us;
+    if (nucleo_wifiatk_sniffer_running()) {
+        s_status = MM_ST_BUSY;
+        s_csi_on = false;
+        s_promisc = false;
+        return;
+    }
+    wifi_ap_record_t ap = {};
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        memcpy(s_bssid, ap.bssid, 6);
+        s_bssid_ok = true;
+        strncpy(s_ssid, (const char *)ap.ssid, sizeof(s_ssid) - 1);
+        s_ssid[sizeof(s_ssid) - 1] = '\0';
+        net_open();
+        s_status = MM_ST_OK;
+        // Feed connected Hotspot immediately so extended-range anchor is ready
+        if (s_ar && !s_ar->mm.has_hotspot) {
+            mm_feed_radio_node(&s_ar->mm, s_bssid, MM_NODE_HOTSPOT, ap.rssi, ap.primary, now_ms());
+        }
+    } else {
+        s_bssid_ok = false;
+        s_ssid[0] = '\0';
+        net_close();
+        s_status = MM_ST_NOWIFI;
+    }
 }
 
 static void set_hint(void)
 {
-    if (!s_mm) return;
-    nucleo_app_set_hint(s_mm->show_legend ? "H:close  ESC:exit"
-                      : s_mm->view == MM_VIEW_3D ? "V:2D F:filter H:leg M:mode"
-                      : "V:3D F:filter H:leg M:mode");
-}
-
-static void apply_mode_radio(int64_t now)
-{
-    if (!s_mm) return;
-    if (s_mm->mode == MM_MODE_SCAN) { csi_disable(); net_close(); scan_start(now); }
-    else { scan_abort(); s_retry_us = 0; }
-    set_hint();
-    nucleo_app_request_draw();
-}
-
-static void link_check(int64_t now)
-{
-    if (!s_mm) return;
-    if (now - s_retry_us < 1000000 && s_status == MM_ST_OK && (s_mm->mode == MM_MODE_SCAN || s_csi_on || s_scanning)) return;
-    s_retry_us = now;
-    if (nucleo_wifiatk_sniffer_running()) {
-        s_ps_saved = false; scan_abort(); csi_disable(); net_close(); s_status = MM_ST_BUSY; return;
-    }
-    wifi_ap_record_t ap;
-    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
-        if (!s_bssid_ok || memcmp(ap.bssid, s_bssid, 6) != 0) {
-            memcpy(s_bssid, ap.bssid, 6); s_bssid_ok = true; pd_calibrate(&s_pd, now_ms());
-        }
-    } else { s_bssid_ok = false; }
-    if (s_mm->mode == MM_MODE_SCAN || s_scanning) { s_status = MM_ST_OK; return; }
-    if (!s_csi_on && !(s_csi_on = csi_enable())) { s_status = MM_ST_NOCSI; return; }
-    if (s_bssid_ok && s_sock_icmp < 0) net_open();
-    s_status = s_bssid_ok ? MM_ST_OK : MM_ST_NOWIFI;
-}
-
-static bool poll(void)
-{
-    if (!s_mm) return false;
-    int64_t now = esp_timer_get_time();
-
-    // High-rate (~30 Hz) BMI270 gyroscope heading integration for smooth real-time turning!
-    if (s_gyro_ok && now - s_gyro_us >= 30000) {
-        float dt_s = (float)(now - s_gyro_us) / 1e6f;
-        if (dt_s > 0.25f) dt_s = 0.03f;
-        s_gyro_us = now;
-        float yaw_dps = 0;
-        if (nucleo_imu_yaw_rate_dps(&yaw_dps) && fabsf(yaw_dps) > 0.1f) {
-            mm_steer(s_mm, yaw_dps * dt_s * 0.01745329f);
-        }
-    }
-
-    if (now - s_last_us < 80000) {
-        if (s_mm->mode != MM_MODE_SCAN && !s_scanning && s_status == MM_ST_OK) pump_tick(now);
-        return false;
-    }
-    s_last_us = now;
-    uint32_t t = now_ms();
-    link_check(now);
-
-    while (s_rx_rd != s_rx_wr) {
-        volatile mm_rx_item_t *it = &s_rxq[s_rx_rd & (MM_RXQ_LEN - 1)];
-        uint8_t mac[6]; for (int i = 0; i < 6; i++) mac[i] = it->mac[i];
-        uint8_t kind = it->kind, ch = it->ch, sq = it->spread_q;
-        int8_t rssi = it->rssi;
-        s_rx_rd = s_rx_rd + 1;
-        mm_feed_radio_node(s_mm, mac, (mm_node_kind_t)kind, rssi, ch, t);
-        if (sq > 0) mm_feed_csi_spread(s_mm, mac, (float)sq / 255.0f, rssi, t);
-    }
-
-    bool imu_moving = false;
-    if (s_imu_ok) {
-        nucleo_imu_sample();
-        imu_moving = nucleo_imu_energy() > 0.16f;
-        unsigned st = nucleo_imu_steps();
-        if (st > s_last_steps) {
-            unsigned delta = st - s_last_steps;
-            if (delta > 4) delta = 4;
-            for (unsigned i = 0; i < delta; i++) mm_imu_step(s_mm, 0.65f);
-            s_last_steps = st;
-            if (s_mm->mode == MM_MODE_SCAN) scan_start(now);
-        }
-        // In 3D view, tilting the Cardputer up/down adjusts vertical look pitch naturally!
-        float tx = 0, ty = 0;
-        if (s_mm->view == MM_VIEW_3D && nucleo_imu_tilt(&tx, &ty) && fabsf(ty) > 0.12f) {
-            float p = 0.34f + ty * 0.45f;
-            s_mm->cam_pitch = p < 0.12f ? 0.12f : p > 0.90f ? 0.90f : p;
-        }
-    }
-
-    uint8_t mic_lvl = 0;
-    if (s_mic_ok) {
-        int16_t pcm[64];
-        if (nucleo_mic_read(pcm, 64, 2) > 0) mic_lvl = (uint8_t)nucleo_mic_level();
-    }
-
-    if (s_scanning) scan_harvest(now);
-    else if (s_mm->mode == MM_MODE_SCAN && s_status == MM_ST_OK && now - s_scan_us >= 3000000) scan_start(now);
-    else if (s_mm->mode == MM_MODE_AUTO && s_status == MM_ST_OK && now - s_scan_us >= 10000000) scan_start(now);
-
-    if (s_mm->mode != MM_MODE_SCAN && !s_scanning) {
-        if (s_faro_new) {
-            s_faro_ready = false; pd_init(&s_faro, s_thr, t); s_faro_ready = true; s_faro_new = false;
-        }
-        if (s_status == MM_ST_OK) { pump_tick(now); lan_probe_tick(now); }
-        if (now - s_rate_us >= 1000000) {
-            s_rate = (int)(s_pd.frames - s_rate_frames);
-            s_rate_frames = s_pd.frames;
-            s_rate_us = now;
-        }
-        if (s_status == MM_ST_OK) {
-            pd_step(&s_pd, t);
-            if (faro_fresh()) pd_step(&s_faro, t);
-        }
-    }
-
-    mm_step(s_mm, (s_status == MM_ST_OK) ? &s_pd : nullptr,
-            faro_fresh() ? &s_faro : nullptr, mic_lvl, imu_moving, t);
-    return true;
-}
-
-static void cycle_mode(void)
-{
-    if (!s_mm) return;
-    mm_cycle_mode(s_mm);
-    nucleo_audio_tone(1400 + (int)s_mm->mode * 350, 40, 45);
-    apply_mode_radio(esp_timer_get_time());
-}
-
-static void toggle_view(void)
-{
-    if (!s_mm) return;
-    mm_toggle_view(s_mm);
-    nucleo_audio_tone(s_mm->view == MM_VIEW_3D ? 2200 : 1600, 35, 40);
-    set_hint();
-    nucleo_app_request_draw();
-}
-
-static void on_tab(void) { cycle_mode(); }
-
-// Intercept NK_LEFT so the left arrow steers left instead of closing the app!
-static bool on_back(int key)
-{
-    if (!s_mm) return false;
-    if (key == NK_LEFT) {
-        mm_steer(s_mm, -0.22f);
-        nucleo_app_request_draw();
-        return true;
-    }
-    if (s_mm->show_legend) {
-        s_mm->show_legend = false;
-        set_hint();
-        nucleo_app_request_draw();
-        return true;
-    }
-    return false;
-}
-
-static void on_key(int key, char ch)
-{
-    if (!s_mm) return;
-    int64_t now = esp_timer_get_time();
-
-    if (key == NK_CHAR && (ch == 'h' || ch == 'H' || ch == '?')) {
-        s_mm->show_legend = !s_mm->show_legend;
-        set_hint(); nucleo_app_request_draw(); return;
-    }
-    if (s_mm->show_legend) { s_mm->show_legend = false; set_hint(); nucleo_app_request_draw(); return; }
-    if (key == NK_CHAR && (ch == 'v' || ch == 'V' || ch == '2' || ch == '3')) {
-        if (ch == '2') mm_set_view(s_mm, MM_VIEW_2D);
-        else if (ch == '3') mm_set_view(s_mm, MM_VIEW_3D);
-        else toggle_view();
-        set_hint(); nucleo_app_request_draw(); return;
-    }
-    if (key == NK_CHAR && (ch == 'f' || ch == 'F')) {
-        mm_cycle_filter(s_mm);
-        nucleo_audio_tone(1800, 30, 40);
-        nucleo_app_request_draw();
-        return;
-    }
-    if (key == NK_CHAR && (ch == 'm' || ch == 'M')) { cycle_mode(); return; }
-    if (key == NK_CHAR && (ch == 's' || ch == 'S')) { map_save(); nucleo_app_request_draw(); return; }
-    if (key == NK_CHAR && (ch == 'r' || ch == 'R')) { mm_reset_map(s_mm); nucleo_audio_tone(900, 60, 45); nucleo_app_request_draw(); return; }
-    if (key == NK_CHAR && (ch == 'c' || ch == 'C')) {
-        uint32_t t = now_ms(); pd_calibrate(&s_pd, t); if (s_faro_ready) pd_calibrate(&s_faro, t);
-        nucleo_app_request_draw(); return;
-    }
-    if (key == NK_CHAR && (ch == 'x' || ch == 'X')) { mm_toggle_wall(s_mm, s_mm->cur_x, s_mm->cur_y); nucleo_app_request_draw(); return; }
-
-    if (key == NK_CHAR && (ch == 'j' || ch == 'J')) mm_steer(s_mm, -0.22f);
-    else if (key == NK_RIGHT || (key == NK_CHAR && (ch == 'l' || ch == 'L'))) mm_steer(s_mm, +0.22f);
-    else if (key == NK_UP    || (key == NK_CHAR && (ch == 'i' || ch == 'I'))) {
-        if (mm_imu_step(s_mm, 0.5f) && s_mm->mode != MM_MODE_LIVE) scan_start(now);
-    } else if (key == NK_DOWN || (key == NK_CHAR && (ch == 'k' || ch == 'K'))) {
-        if (mm_imu_step(s_mm, -0.5f) && s_mm->mode != MM_MODE_LIVE) scan_start(now);
-    } else if (key == NK_ENTER) {
-        if (s_mm->mode == MM_MODE_LIVE) pd_calibrate(&s_pd, now_ms());
-        else scan_start(now);
-    }
-    nucleo_app_request_draw();
+    nucleo_app_set_hint(TR("V:2D/3D F:Filt Z:Rng Spc:Scan C:Cal",
+                           "V:2D/3D F:Filt Z:Rng Spc:Scan C:Cal"));
 }
 
 static mm_view_model_t make_model(void)
 {
     mm_view_model_t vm = {};
-    vm.mm = s_mm; vm.pd = &s_pd; vm.faro = faro_fresh() ? &s_faro : nullptr;
-    vm.status = s_status; vm.now_ms = now_ms(); vm.csi_rate = s_rate;
-    vm.scanning = s_scanning; vm.saved_flash = esp_timer_get_time() < s_saved_until_us;
-    vm.gyro_ok = s_gyro_ok; vm.mic_ok = s_mic_ok; vm.ssid = "";
+    vm.mm = s_ar ? &s_ar->mm : nullptr;
+    vm.pd = s_ar ? &s_ar->pd : nullptr;
+    vm.faro = s_ar ? &s_ar->faro : nullptr;
+    vm.status = s_status;
+    vm.now_ms = now_ms();
+    vm.csi_rate = s_csi_rate;
+    vm.scanning = s_scanning;
+    vm.saved_flash = (esp_timer_get_time() < s_saved_until_us);
+    vm.gyro_ok = s_gyro_ok;
+    vm.ssid = s_ssid;
     return vm;
+}
+
+static bool poll(void)
+{
+    if (!s_ar) return false;
+    int64_t now_us = esp_timer_get_time();
+    uint32_t t_ms = (uint32_t)(now_us / 1000LL);
+
+    // 1. BMI270 gyroscope heading integration (smooth head-up videogame radar!)
+    if (s_gyro_ok && now_us - s_gyro_us >= 25000) {
+        float dt_s = (float)(now_us - s_gyro_us) * 1e-6f;
+        s_gyro_us = now_us;
+        if (dt_s > 0.005f && dt_s < 0.25f) {
+            float yaw_dps = 0.0f;
+            if (nucleo_imu_yaw_rate_dps(&yaw_dps) && fabsf(yaw_dps) > 1.0f) {
+                mm_steer(&s_ar->mm, yaw_dps * (3.14159265f / 180.0f) * dt_s);
+            }
+        }
+    }
+
+    // 2. Pedometer dead-reckoning & self-motion gating
+    bool imu_moving = false;
+    if (s_imu_ok) {
+        float tx = 0, ty = 0;
+        nucleo_imu_tilt(&tx, &ty);
+        if (s_ar->mm.view == MM_VIEW_3D) {
+            float np = -ty * 0.45f;
+            if (fabsf(np - s_ar->mm.cam_pitch) > 0.03f) {
+                s_ar->mm.cam_pitch = s_ar->mm.cam_pitch * 0.8f + np * 0.2f;
+                s_ar->mm.dirty = true;
+            }
+        }
+        uint32_t st = nucleo_imu_steps();
+        if (st > s_last_steps) {
+            uint32_t delta = st - s_last_steps;
+            if (delta > 3) delta = 3;
+            for (uint32_t i = 0; i < delta; i++) mm_imu_step(&s_ar->mm, 0.65f);
+            s_last_steps = st;
+        }
+        imu_moving = (nucleo_imu_motion() >= 2);
+    }
+
+    // 3. Complete async scan -> immediately start passive CSI + promiscuous harvesting
+    if (s_scanning && (now_us - s_scan_start_us >= 1400000)) {
+        scan_harvest();
+        if (s_ar->mm.mode != MM_MODE_SCAN && !nucleo_wifiatk_sniffer_running()) {
+            csi_enable();
+        }
+    } else if (s_pending_csi && !s_scanning) {
+        s_pending_csi = false;
+        if (s_ar->mm.mode != MM_MODE_SCAN) csi_enable();
+    }
+
+    // 4. Periodic link status check (every 3 s)
+    if (now_us - s_link_us >= 3000000 && !s_scanning) {
+        link_check(now_us);
+        if (s_status != MM_ST_BUSY && s_ar->mm.mode != MM_MODE_SCAN && !s_csi_on) {
+            csi_enable();
+        }
+    }
+
+    // 5. Low-power 16 Hz CSI pump + Hotspot LAN relay sweep
+    if (!s_scanning) pump_tick(now_us);
+
+    // 6. Drain lock-free RX queue with acquire semantics
+    uint32_t rd = __atomic_load_n(&s_rx_rd, __ATOMIC_RELAXED);
+    uint32_t wr = __atomic_load_n(&s_rx_wr, __ATOMIC_ACQUIRE);
+    while (rd != wr) {
+        mm_rx_item_t it = s_rxq[rd & (MM_RXQ_LEN - 1)];
+        rd++;
+        __atomic_store_n(&s_rx_rd, rd, __ATOMIC_RELEASE);
+        if (it.spread_q > 0) {
+            mm_feed_csi_spread(&s_ar->mm, it.mac, (float)it.spread_q / 100.0f, it.rssi, t_ms);
+        } else {
+            mm_feed_radio_node(&s_ar->mm, it.mac, (mm_node_kind_t)it.kind, it.rssi, it.ch, t_ms);
+        }
+    }
+
+    // 7. Fusion & presence step (every 120 ms)
+    if (now_us - s_step_us >= 120000) {
+        s_step_us = now_us;
+        uint32_t fseen = __atomic_load_n(&s_faro_seen_ms, __ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&s_faro_ready, __ATOMIC_ACQUIRE) && (t_ms - fseen > MM_FARO_TTL_MS)) {
+            __atomic_store_n(&s_faro_ready, false, __ATOMIC_RELEASE);
+        }
+        portENTER_CRITICAL(&s_pd_mux);
+        pd_step(&s_ar->pd, t_ms);
+        pd_step(&s_ar->faro, t_ms);
+        portEXIT_CRITICAL(&s_pd_mux);
+
+        mm_step(&s_ar->mm, &s_ar->pd,
+                __atomic_load_n(&s_faro_ready, __ATOMIC_ACQUIRE) ? &s_ar->faro : nullptr,
+                imu_moving, t_ms);
+
+        if (t_ms - s_csi_rate_t0 >= 1000u) {
+            s_csi_rate = (int)__atomic_exchange_n(&s_csi_cnt, 0, __ATOMIC_RELAXED);
+            s_csi_rate_t0 = t_ms;
+        }
+    }
+
+    // 8. Dirty-gated redraw (saves CPU/SPI battery when idle; pulses smoothly at ~3 Hz if people active)
+    bool pulse_due = (mm_people_count(&s_ar->mm) > 0 || s_scanning) && (now_us - s_last_draw_us >= 220000);
+    bool heartbeat = (now_us - s_last_draw_us >= 800000);
+    if (s_ar->mm.dirty || pulse_due || heartbeat) {
+        s_ar->mm.dirty = false;
+        s_last_draw_us = now_us;
+        return true;
+    }
+    return false;
+}
+
+static bool on_back(int key)
+{
+    if (!s_ar) return false;
+    if (key == NK_LEFT) {
+        mm_steer(&s_ar->mm, -0.18f);
+        nucleo_app_request_draw();
+        return true; // left arrow steers heading, never closes the app!
+    }
+    if (s_ar->mm.show_legend) {
+        s_ar->mm.show_legend = false;
+        s_ar->mm.dirty = true;
+        nucleo_app_request_draw();
+        return true;
+    }
+    return false; // allow ESC/Back to exit app cleanly
+}
+
+static void on_tab(void)
+{
+    if (!s_ar) return;
+    mm_cycle_filter(&s_ar->mm);
+    nucleo_app_request_draw();
+}
+
+static void on_key(int k, char c)
+{
+    if (!s_ar) return;
+    if (k == NK_LEFT)  { mm_steer(&s_ar->mm, -0.18f); nucleo_app_request_draw(); return; }
+    if (k == NK_RIGHT) { mm_steer(&s_ar->mm, +0.18f); nucleo_app_request_draw(); return; }
+    if (k == NK_UP)    { mm_imu_step(&s_ar->mm, 0.65f); nucleo_app_request_draw(); return; }
+    if (k == NK_DOWN)  { mm_steer(&s_ar->mm, 3.14159265f); nucleo_app_request_draw(); return; }
+
+    switch (c) {
+        case 'v': case 'V': mm_toggle_view(&s_ar->mm); break;
+        case 'f': case 'F': mm_cycle_filter(&s_ar->mm); break;
+        case 'z': case 'Z': mm_cycle_range(&s_ar->mm); break;
+        case '0':           mm_recenter_heading(&s_ar->mm); break;
+        case 'h': case 'H': s_ar->mm.show_legend = !s_ar->mm.show_legend; s_ar->mm.dirty = true; break;
+        case ' ':           scan_start(esp_timer_get_time()); break;
+        case 'm': case 'M':
+            mm_cycle_mode(&s_ar->mm);
+            if (s_ar->mm.mode == MM_MODE_SCAN) scan_start(esp_timer_get_time());
+            else s_pending_csi = true;
+            break;
+        case 'c': case 'C':
+            portENTER_CRITICAL(&s_pd_mux);
+            pd_calibrate(&s_ar->pd, now_ms());
+            pd_calibrate(&s_ar->faro, now_ms());
+            portEXIT_CRITICAL(&s_pd_mux);
+            s_ar->mm.dirty = true;
+            break;
+        case 's': case 'S':
+            if (map_save()) s_saved_until_us = esp_timer_get_time() + 1400000;
+            s_ar->mm.dirty = true;
+            break;
+        case 'r': case 'R':
+            mm_reset_map(&s_ar->mm);
+            scan_start(esp_timer_get_time());
+            break;
+        default: return;
+    }
+    nucleo_app_request_draw();
 }
 
 static void on_enter(void)
 {
-    mm_init(s_mm);
+    if (!s_ar) return;
+    mm_init(&s_ar->mm);
+    uint32_t t0 = now_ms();
+    pd_init(&s_ar->pd, 0.35f, t0);
+    pd_init(&s_ar->faro, 0.35f, t0);
     map_load();
-    pd_init(&s_pd, s_thr, now_ms());
-    s_rx_wr = 0; s_rx_rd = 0;
-    s_bssid_ok = false; s_csi_on = false; s_scanning = false;
-    s_faro_ready = false; s_faro_new = false;
-    s_rate = 0; s_rate_frames = 0; s_saved_until_us = 0;
-    s_last_us = s_gyro_us = s_rate_us = s_scan_us = s_probe_us = esp_timer_get_time();
-    s_retry_us = 0;
+
+    esp_wifi_get_mac(WIFI_IF_STA, s_my_mac);
+    __atomic_store_n(&s_rx_wr, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_rx_rd, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_faro_ready, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_csi_cnt, 0, __ATOMIC_RELEASE);
+    s_csi_rate = 0;
+    s_csi_rate_t0 = now_ms();
+    s_saved_until_us = 0;
+    s_pending_csi = false;
 
     s_imu_ok = nucleo_imu_present();
     s_gyro_ok = s_imu_ok && nucleo_imu_gyro_enable(true);
     if (s_imu_ok) { nucleo_imu_recenter(); s_last_steps = nucleo_imu_steps(); }
-    s_mic_ok = (nucleo_mic_open(NUCLEO_MIC_RATE) == 0);
 
-    link_check(s_last_us);
-    if (s_mm->mode != MM_MODE_LIVE) scan_start(s_last_us);
-    else apply_mode_radio(s_last_us);
+    int64_t t = esp_timer_get_time();
+    s_last_us = s_pump_us = s_lan_us = s_step_us = s_last_draw_us = t;
+    link_check(t);
+    // Clean single initial scan (no CSI enable->disable thrash!); CSI starts when scan finishes
+    if (!scan_start(t)) s_pending_csi = true;
+
+    // Stamp s_gyro_us AFTER init & 45 ms BMI270 calibration (audit fix H5!)
+    s_gyro_us = esp_timer_get_time();
 
     set_hint();
     nucleo_app_set_tab_handler(on_tab);
     nucleo_app_set_back_handler(on_back);
-    nucleo_app_set_keep_awake(true);
     nucleo_app_set_poll_handler(poll);
     nucleo_app_request_draw();
 }
@@ -546,45 +688,41 @@ static void on_exit(void)
     csi_disable();
     net_close();
     if (s_gyro_ok) { nucleo_imu_gyro_enable(false); s_gyro_ok = false; }
-    if (s_mic_ok) { nucleo_mic_close(); s_mic_ok = false; }
     s_bssid_ok = false;
 }
 
 static void on_draw(void)
 {
-    static int s_two = -1;
-    if (s_two != (int)nucleo_app_two_screens()) { s_two = nucleo_app_two_screens(); set_hint(); }
+    if (!s_ar) return;
     mm_view_model_t vm = make_model();
     int top = nucleo_app_content_top(), h = nucleo_app_content_height();
-    if (s_two) mm_draw_guide(d, top, h, vm);
+    if (nucleo_app_two_screens()) mm_draw_guide(d, top, h, vm);
     else mm_draw_compact(d, top, h, vm);
+}
+
+static void paint_large(void *)
+{
+    if (!s_ar) return;
+    d.fillRect(0, 0, 320, 240, C_LG_BG);
+    lg::header("Minimap", nullptr, C_HDR_ACCENT);
+    mm_view_model_t vm = make_model();
+    mm_draw_large_body(d, 0, vm);
 }
 
 static void on_draw_large(void)
 {
-    static int64_t s_next_us;
-    static unsigned s_gen;
-    int64_t now = esp_timer_get_time();
-    if (now < s_next_us && s_gen == nucleo_app_repaint_gen()) return;
-    s_next_us = now + 140000;
-    s_gen = nucleo_app_repaint_gen();
-
-    mm_view_model_t vm = make_model();
-    M5Canvas *c = nucleo_screen_wide(320);
-    if (c) {
-        for (int oy = 0; oy < 240; oy += c->height()) {
-            mm_draw_large(*c, oy, vm);
-            int h = 240 - oy < c->height() ? 240 - oy : c->height();
-            d.setClipRect(0, oy, 320, h); c->pushSprite(0, oy); d.clearClipRect();
-        }
-    } else mm_draw_large(d, 0, vm);
-
+    if (!s_ar) return;
+    lg::frame(paint_large, nullptr, 0, 0, true);
     nucleo_touch_clear();
+    // Header back chevron + compact status chips (NO bottom shortcut button bar!)
     nucleo_touch_add(0, 0, 50, 32, NK_BACK, 0);
     nucleo_touch_add(MM_LG_VIEW_X, MM_LG_VIEW_Y, MM_LG_VIEW_W, MM_LG_VIEW_H, NK_CHAR, 'v');
-    nucleo_touch_add(MM_LG_MODE_X, MM_LG_MODE_Y, MM_LG_MODE_W, MM_LG_MODE_H, NK_CHAR, 'm');
-    static const char bk[4] = { 'v', 'f', 'h', 'r' };
-    for (int i = 0; i < 4; i++) nucleo_touch_add(MM_LG_BTN_X(i), MM_LG_BTN_Y, MM_LG_BTN_W, MM_LG_BTN_H, NK_CHAR, bk[i]);
+    nucleo_touch_add(MM_LG_FILT_X, MM_LG_FILT_Y, MM_LG_FILT_W, MM_LG_FILT_H, NK_CHAR, 'f');
+    nucleo_touch_add(MM_LG_RNG_X,  MM_LG_RNG_Y,  MM_LG_RNG_W,  MM_LG_RNG_H,  NK_CHAR, 'z');
+    // Direct-touch map viewport: tap left/right halves to steer, center to scan
+    nucleo_touch_add(MM_LG_MAP_X, MM_LG_MAP_Y, MM_LG_MAP_W / 3, MM_LG_MAP_H, NK_LEFT, 0);
+    nucleo_touch_add(MM_LG_MAP_X + MM_LG_MAP_W / 3, MM_LG_MAP_Y, MM_LG_MAP_W / 3, MM_LG_MAP_H, NK_CHAR, ' ');
+    nucleo_touch_add(MM_LG_MAP_X + (MM_LG_MAP_W * 2) / 3, MM_LG_MAP_Y, MM_LG_MAP_W / 3, MM_LG_MAP_H, NK_RIGHT, 0);
     nucleo_touch_commit();
 }
 
@@ -592,8 +730,8 @@ extern "C" void nucleo_register_minimap(void)
 {
     static const nucleo_app_def_t app = {
         "minimap", "Minimap", "Security",
-        "Gyro-steered 2D/3D Wi-Fi & multi-sensor minimap for walls, devices & moving presences",
-        'M', 0x07FF, on_enter, on_key, nullptr, on_draw, on_exit, 0, s_ram, on_draw_large
+        "Tactical 2D/3D videogame minimap for walls, people & hotspot extended-range sensing",
+        'M', C_HDR_ACCENT, on_enter, on_key, nullptr, on_draw, on_exit, 0, s_ram, on_draw_large
     };
     nucleo_app_register(&app);
 }

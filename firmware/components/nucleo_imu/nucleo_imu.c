@@ -241,8 +241,26 @@ bool nucleo_imu_gyro_enable(bool on)
         if (reg_w_retry(R_GYR_CONF, 0xA9) != ESP_OK) return false;   // 200 Hz, normal BWP
         if (reg_w_retry(R_GYR_RANGE, 0x02) != ESP_OK) return false;  // +/-500 dps (65.536 LSB/dps)
         if (reg_w_retry(R_PWR_CTRL, 0x06) != ESP_OK) return false;   // ACC + GYR ON
-        vTaskDelay(pdMS_TO_TICKS(15));
-        s_gbx = s_gby = s_gbz = 0;
+        vTaskDelay(pdMS_TO_TICKS(45));                               // BMI270 gyro startup >= 45 ms
+        // Seed initial zero-rate bias from 8 quick samples (handles offsets > 3.5 dps)
+        float sx = 0, sy = 0, sz = 0;
+        int ok = 0;
+        const float SCALE = 1.0f / 65.536f;
+        for (int i = 0; i < 8; i++) {
+            uint8_t b[6];
+            if (reg_r(R_GYR_DATA, b, 6) == ESP_OK) {
+                float x = (float)(int16_t)(b[0] | (b[1] << 8)) * SCALE;
+                float y = (float)(int16_t)(b[2] | (b[3] << 8)) * SCALE;
+                float z = (float)(int16_t)(b[4] | (b[5] << 8)) * SCALE;
+                if (fabsf(x) < 20.0f && fabsf(y) < 20.0f && fabsf(z) < 20.0f) {
+                    sx += x; sy += y; sz += z; ok++;
+                }
+            }
+            vTaskDelay(pdMS_TO_TICKS(4));
+        }
+        s_gbx = ok ? (sx / (float)ok) : 0.0f;
+        s_gby = ok ? (sy / (float)ok) : 0.0f;
+        s_gbz = ok ? (sz / (float)ok) : 0.0f;
         s_gyro_on = true;
         return true;
     } else {

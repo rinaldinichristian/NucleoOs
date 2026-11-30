@@ -197,7 +197,7 @@ static const struct { const char *id, *it, *en, *es, *fr, *de; } APP_NAME_TR[] =
     { "link",        "Vicino",              "Nearby",         "Cerca",          "Proche",           "Nahe" },
     { "mail",        "Posta",               "Mail",           "Correo",         "Courrier",         "Mail" },
     { "micspec",     "Spettro Mic",         "Mic Spectrum",   "Espectro Mic",   "Spectre Mic",      "Mik-Spektrum" },
-    { "minimap",     "Minimappa",           "Minimap",        "Minimapa",       "Minicarte",        "Minimap" },
+    { "minimap",     "Minimap",             "Minimap",        "Minimap",        "Minimap",          "Minimap" },
     { "music",       "Musica",              "Music",          "Musica",         "Musique",          "Musik" },
     { "notepad",     "Note",                "Notes",          "Notas",          "Notes",            "Notizen" },
     { "notify",      "Notifiche",           "Notifications",  "Notificaciones", "Notifications",    "Hinweise" },

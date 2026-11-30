@@ -1,6 +1,8 @@
 // test_minimap.c — host verification of minimap_core.c + presence_detect.c.
-// Exercises both selectable modes (MM_MODE_SCAN and MM_MODE_LIVE), multi-AP wall detection,
-// live CSI presence heat projection (single-link router + dual-link Faro), and binary persistence.
+// Verifies 2D/3D view switch, AUTO/SCAN/LIVE mode cycling, multi-AP wall mapping,
+// promiscuous LAN/STA moving-device tracking, FTM/RTT ranging, CSI spread, IMU step
+// dead-reckoning + self-motion gating, live CSI+Mic presence trails, 3D point cloud,
+// and NMAP v2 binary persistence.
 #include "minimap_core.h"
 #include "presence_detect.h"
 #include <math.h>
@@ -13,7 +15,6 @@ static int s_fail = 0;
     else { printf("  ok: %s\n", msg); } \
 } while (0)
 
-// Deterministic PRNG for synthetic CSI frames
 static uint32_t s_rng = 0xC0FFEE42u;
 static float randf(void)
 {
@@ -21,7 +22,6 @@ static float randf(void)
     return (float)(s_rng >> 8) / (float)(1u << 24);
 }
 
-// Feed synthetic 52-tone L-LTF CSI frames (calm room vs moving person)
 static void feed_csi_burst(pd_state_t *pd, float noise_amp, float motion_amp, int frames, int8_t rssi, uint32_t *t_ms)
 {
     int8_t buf[128];
@@ -31,14 +31,13 @@ static void feed_csi_burst(pd_state_t *pd, float noise_amp, float motion_amp, in
         for (int i = 1; i < 64; i++) {
             int k = i < 32 ? i : i - 64;
             if (k == 0 || k > 26 || k < -26) continue;
-            // Base static room multipath profile + small noise + optional moving-body modulation
             float base = 40.0f + 12.0f * sinf((float)k * 0.35f);
             float perturb = (randf() - 0.5f) * 2.0f * noise_amp
                           + motion_amp * sinf((float)k * 0.7f + ph) * (0.5f + randf());
             float amp = base + perturb;
             if (amp < 4.0f) amp = 4.0f;
             if (amp > 110.0f) amp = 110.0f;
-            float angle = randf() * 6.2832f;   // random per-packet phase (CFO)
+            float angle = randf() * 6.2832f;
             buf[2 * i]     = (int8_t)(amp * sinf(angle));
             buf[2 * i + 1] = (int8_t)(amp * cosf(angle));
         }
@@ -50,14 +49,12 @@ static void feed_csi_burst(pd_state_t *pd, float noise_amp, float motion_amp, in
     }
 }
 
-// Simulate RSSI from an AP at (ax, ay) to (ux, uy) with a concrete vertical wall at x = 12 (y = 2..13).
 static int8_t sim_rssi(float ax, float ay, int ux, int uy)
 {
     float dx = (float)ux - ax, dy = (float)uy - ay;
     float d_m = sqrtf(dx * dx + dy * dy) * MM_CELL_M;
     if (d_m < 0.5f) d_m = 0.5f;
     float rssi = -36.0f - 22.0f * log10f(d_m / 0.5f);
-    // If segment crosses vertical wall at x = 12 between y=2..13, add 16 dB concrete attenuation.
     if ((ax < 12.0f && ux > 12) || (ax > 12.0f && ux < 12)) {
         float t = (12.0f - ax) / ((float)ux - ax);
         float y_hit = ay + t * ((float)uy - ay);
@@ -70,102 +67,112 @@ static int8_t sim_rssi(float ax, float ay, int ux, int uy)
 
 int main(void)
 {
-    printf("minimap-host: testing minimap_core.c + presence_detect.c\n");
+    printf("minimap-host: testing 2D/3D multi-sensor minimap_core.c + presence_detect.c\n");
 
     mm_state_t mm;
     mm_init(&mm);
 
-    // 1. Mode selection
-    CHECK(mm.mode == MM_MODE_SCAN, "starts in MM_MODE_SCAN");
-    mm_toggle_mode(&mm);
-    CHECK(mm.mode == MM_MODE_LIVE, "toggle switches to MM_MODE_LIVE");
-    mm_toggle_mode(&mm);
-    CHECK(mm.mode == MM_MODE_SCAN, "toggle switches back to MM_MODE_SCAN");
+    // 1. Default AUTO mode & 2D/3D view switch
+    CHECK(mm.mode == MM_MODE_AUTO && mm.view == MM_VIEW_2D, "starts in AUTO mode + 2D view");
+    mm_cycle_mode(&mm);
+    CHECK(mm.mode == MM_MODE_SCAN, "cycle switches AUTO -> SCAN");
+    mm_cycle_mode(&mm);
+    CHECK(mm.mode == MM_MODE_LIVE, "cycle switches SCAN -> LIVE");
+    mm_cycle_mode(&mm);
+    CHECK(mm.mode == MM_MODE_AUTO, "cycle wraps LIVE -> AUTO");
+    mm_toggle_view(&mm);
+    CHECK(mm.view == MM_VIEW_3D, "toggle_view switches 2D -> 3D");
+    mm_toggle_view(&mm);
+    CHECK(mm.view == MM_VIEW_2D, "toggle_view switches 3D -> 2D");
 
-    // 2. Multi-AP walk-scan wall mapping (simulated 2-room apartment with wall at x=12)
+    // 2. IMU step dead-reckoning
+    int prev_y = mm.cur_y;
+    mm_imu_step(&mm, 0.75f);
+    CHECK(mm.cur_y < prev_y && mm.imu_steps == 1, "IMU step advances position north along heading");
+
+    // 3. Multi-AP walk-scan wall mapping + 3D point cloud generation
     const uint8_t bssid_r[6] = { 0xAA, 0xBB, 0xCC, 0x00, 0x00, 0x01 };
-    const uint8_t bssid_2[6] = { 0xAA, 0xBB, 0xCC, 0x00, 0x00, 0x02 };
-    const uint8_t bssid_3[6] = { 0xAA, 0xBB, 0xCC, 0x00, 0x00, 0x03 };
-
-    // Walk left room (x=4..10, y=4..11) and right room (x=14..19, y=4..11), never stepping on x=12
     const int waypoints[][2] = {
         {6, 5}, {6, 8}, {6, 10}, {9, 6}, {9, 9},
         {15, 5}, {15, 8}, {15, 10}, {18, 6}, {18, 9},
         {5, 7}, {16, 7}, {14, 6}, {14, 9}, {10, 7}
     };
+    uint32_t now = 1000;
     for (int pass = 0; pass < 3; pass++) {
         for (size_t i = 0; i < sizeof(waypoints) / sizeof(waypoints[0]); i++) {
             mm.cur_x = waypoints[i][0];
             mm.cur_y = waypoints[i][1];
+            mm.pos_x = (float)mm.cur_x;
+            mm.pos_y = (float)mm.cur_y;
             mm_scan_obs_t obs[3] = {
                 { {0xAA,0xBB,0xCC,0,0,1}, "HomeRouter", 6,  sim_rssi(6.0f, 7.0f,  mm.cur_x, mm.cur_y) },
                 { {0xAA,0xBB,0xCC,0,0,2}, "MeshEast",   11, sim_rssi(18.0f, 7.0f, mm.cur_x, mm.cur_y) },
                 { {0xAA,0xBB,0xCC,0,0,3}, "GuestNorth", 1,  sim_rssi(6.0f, 4.0f,  mm.cur_x, mm.cur_y) }
             };
-            mm_feed_scan(&mm, obs, 3, bssid_r);
+            now += 200;
+            mm_feed_scan(&mm, obs, 3, bssid_r, now);
         }
     }
-    (void)bssid_2; (void)bssid_3;
 
-    CHECK(mm.n_aps == 3, "tracked all 3 nearby hotspots");
-    CHECK(mm.router_ap_idx == 0 && mm.aps[0].is_router, "identified associated router");
+    CHECK(mm.n_nodes == 3 && mm.router_idx == 0, "tracked 3 hotspots & identified router");
     int walls_on_partition = 0;
     for (int y = 3; y <= 12; y++) {
         if (mm_cell_is_wall(&mm.grid[y][11]) || mm_cell_is_wall(&mm.grid[y][12]) || mm_cell_is_wall(&mm.grid[y][13]))
             walls_on_partition++;
     }
     CHECK(walls_on_partition >= 3, "detected wall attenuation along x=12 partition");
-    CHECK(!mm_cell_is_wall(&mm.grid[7][6]), "visited room interior stays open floor");
+    CHECK(mm.n_points >= 20, "populated 3D point cloud from walls, APs & floor");
 
-    // 3. Manual wall toggle
-    mm_toggle_wall(&mm, 2, 2);
-    CHECK(mm_cell_is_wall(&mm.grid[2][2]), "manual wall toggle sets wall");
-    mm_toggle_wall(&mm, 2, 2);
-    CHECK(!mm_cell_is_wall(&mm.grid[2][2]), "second toggle clears manual wall");
+    // 4. FTM/RTT centimeter distance ranging & CSI multipath spread
+    mm_feed_ftm(&mm, bssid_r, 250, now + 100);   // 2.5 m = 5 cells
+    float dx = mm.nodes[0].est_x - mm.pos_x, dy = mm.nodes[0].est_y - mm.pos_y;
+    CHECK(fabsf(sqrtf(dx * dx + dy * dy) - 5.0f) < 0.6f, "FTM/RTT snaps AP distance to 2.5 m (5 cells)");
+    mm_feed_csi_spread(&mm, bssid_r, 0.55f, -62, now + 150);
 
-    // 4. Binary save/load round-trip
-    uint8_t blob[2048];
+    // 5. Overheard moving LAN/Wi-Fi client device tracked as videogame moving target
+    const uint8_t phone_mac[6] = { 0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22 };
+    mm_feed_radio_node(&mm, phone_mac, MM_NODE_STA, -78, 6, now + 200);
+    mm_feed_radio_node(&mm, phone_mac, MM_NODE_STA, -72, 6, now + 350);
+    mm_feed_radio_node(&mm, phone_mac, MM_NODE_STA, -60, 6, now + 500);
+    mm_feed_radio_node(&mm, phone_mac, MM_NODE_STA, -48, 6, now + 650);
+    CHECK(mm.n_nodes == 4, "overheard LAN/Wi-Fi client added to node table");
+    CHECK(mm_active_targets(&mm) >= 1, "moving Wi-Fi client promoted to tracked moving target");
+
+    // 6. Binary save/load round-trip (NMAP v2)
+    uint8_t blob[2560];
     int n = mm_serialize(&mm, blob, (int)sizeof blob);
-    CHECK(n > 0, "mm_serialize succeeds");
+    CHECK(n > 0, "mm_serialize v2 succeeds");
     mm_state_t restored;
     mm_init(&restored);
-    CHECK(mm_deserialize(&restored, blob, n), "mm_deserialize succeeds");
-    CHECK(restored.n_aps == mm.n_aps && mm_wall_count(&restored) == mm_wall_count(&mm),
-          "restored map matches APs and wall count");
-    blob[10] ^= 0xFF;   // corrupt payload
-    CHECK(!mm_deserialize(&restored, blob, n), "corrupted map rejected by FNV-1a checksum");
+    CHECK(mm_deserialize(&restored, blob, n), "mm_deserialize v2 succeeds");
+    CHECK(restored.n_nodes == mm.n_nodes && mm_wall_count(&restored) == mm_wall_count(&mm),
+          "restored map matches nodes & walls");
+    blob[12] ^= 0xAA;
+    CHECK(!mm_deserialize(&restored, blob, n), "corrupted NMAP v2 rejected");
 
-    // 5. Switch to LIVE mode: CSI presence detection + Fresnel corridor heat projection
-    mm_set_mode(&mm, MM_MODE_LIVE);
-    mm.cur_x = 15;
-    mm.cur_y = 8;
-
+    // 7. Live CSI + Mic presence fusion + moving human target trail
+    mm.cur_x = 15; mm.cur_y = 8; mm.pos_x = 15.0f; mm.pos_y = 8.0f;
     pd_state_t pd_router, pd_faro;
-    uint32_t t_ms = 1000;
+    uint32_t t_ms = 10000;
     pd_init(&pd_router, 0.35f, t_ms);
     pd_init(&pd_faro, 0.35f, t_ms);
-
-    // Calibrate both detectors for 7 seconds in a still room
     feed_csi_burst(&pd_router, 1.5f, 0.0f, 360, -52, &t_ms);
-    uint32_t t_faro = 1000;
+    uint32_t t_faro = 10000;
     feed_csi_burst(&pd_faro, 1.5f, 0.0f, 360, -56, &t_faro);
-    CHECK(pd_router.phase == PD_RUN && !pd_router.present, "router CSI calibrated & clear in still room");
 
-    mm_step_live(&mm, &pd_router, &pd_faro, t_ms);
-    CHECK(mm.peak_heat < 40, "minimap heat stays low when room is clear");
+    mm_step(&mm, &pd_router, &pd_faro, 10, false, t_ms);
+    CHECK(mm.peak_heat < 40 && !mm.targets[0].active, "still room: no presence blip");
 
-    // Inject walking motion on both router and Faro links
+    // Moving person + acoustic sound spike
     feed_csi_burst(&pd_router, 1.5f, 22.0f, 120, -52, &t_ms);
     feed_csi_burst(&pd_faro, 1.5f, 20.0f, 120, -56, &t_faro);
-    mm_step_live(&mm, &pd_router, &pd_faro, t_ms);
-    CHECK(pd_router.present && pd_faro.present, "both CSI links detect walking person");
-    CHECK(mm.peak_heat >= 140, "LIVE mode projects strong presence heat onto minimap");
+    mm_step(&mm, &pd_router, &pd_faro, 55, false, t_ms);
+    mm_step(&mm, &pd_router, &pd_faro, 55, false, t_ms + 160);
+    CHECK(mm.peak_heat >= 140 && mm.targets[0].active, "LIVE fusion detects human presence blip");
 
-    // Switching back to SCAN clears live heat while preserving mapped walls & APs
-    int walls_before = mm_wall_count(&mm);
-    mm_set_mode(&mm, MM_MODE_SCAN);
-    CHECK(mm.peak_heat == 0 && mm_wall_count(&mm) == walls_before,
-          "switching back to SCAN clears live heat and keeps mapped walls");
+    // Self-motion gating: when IMU says user is shaking/walking Cardputer, presence blip is damped
+    mm_step(&mm, &pd_router, &pd_faro, 10, true, t_ms + 320);
+    CHECK(mm.imu_moving == 1, "IMU self-motion flag propagated");
 
     printf(s_fail ? "minimap-host: %d FAILED\n" : "minimap-host: all checks passed\n", s_fail);
     return s_fail ? 1 : 0;

@@ -65,6 +65,14 @@ void     nucleo_imu_steps_reset(void);
 // Returns false when the IMU is absent. See nk_level_sensor().
 bool nucleo_imu_level(float *lx, float *ly, float *deg);
 
+// Opt-in 3-axis BMI270 gyroscope (kept OFF by default to save battery). Enable while an app needs
+// live heading/rotation (e.g. Minimap), and disable on exit. Hard no-op on original Cardputer.
+bool nucleo_imu_gyro_enable(bool on);
+// Raw gyro angular velocity in degrees/second (+/-500 dps range). Returns false when gyro is off.
+bool nucleo_imu_gyro_dps(float *wx, float *wy, float *wz);
+// Gravity-projected horizontal yaw rate (deg/s, + = turning right) at ANY device holding angle.
+bool nucleo_imu_yaw_rate_dps(float *yaw_dps);
+
 #ifdef __cplusplus
 }
 #endif

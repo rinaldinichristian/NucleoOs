@@ -48,9 +48,12 @@ static const char *TAG = "imu";
 // --- BMI270 registers ---
 #define R_CHIP_ID    0x00      // expect 0x24
 #define R_ACC_DATA   0x0C      // ACC_X_LSB .. ACC_Z_MSB (6 bytes, little-endian int16)
+#define R_GYR_DATA   0x12      // GYR_X_LSB .. GYR_Z_MSB (6 bytes, little-endian int16)
 #define R_INT_STATUS 0x21      // low nibble (message) == 0x01 means config init OK
 #define R_ACC_CONF   0x40
 #define R_ACC_RANGE  0x41
+#define R_GYR_CONF   0x42
+#define R_GYR_RANGE  0x43
 #define R_INIT_CTRL  0x59
 #define R_INIT_ADDR0 0x5B
 #define R_INIT_ADDR1 0x5C
@@ -62,6 +65,8 @@ static const char *TAG = "imu";
 
 static i2c_master_dev_handle_t s_dev;       // NULL = absent
 static bool   s_up;                         // streaming
+static bool   s_gyro_on;                    // opt-in gyroscope active
+static float  s_gbx, s_gby, s_gbz;          // slow stationary gyro bias (dps)
 static bool   s_lpf_seeded;
 static float  s_fx, s_fy, s_fz;             // low-passed accel (raw LSB)
 static float  s_nx, s_ny, s_nz;             // neutral unit vector
@@ -227,6 +232,73 @@ bool nucleo_imu_init(void *i2c_bus)
 bool nucleo_imu_present(void) { return s_up; }
 
 const char *nucleo_imu_debug(void) { return s_diag; }
+
+bool nucleo_imu_gyro_enable(bool on)
+{
+    if (!s_up) return false;
+#ifdef IMU_HAVE_CONFIG
+    if (on) {
+        if (reg_w_retry(R_GYR_CONF, 0xA9) != ESP_OK) return false;   // 200 Hz, normal BWP
+        if (reg_w_retry(R_GYR_RANGE, 0x02) != ESP_OK) return false;  // +/-500 dps (65.536 LSB/dps)
+        if (reg_w_retry(R_PWR_CTRL, 0x06) != ESP_OK) return false;   // ACC + GYR ON
+        vTaskDelay(pdMS_TO_TICKS(15));
+        s_gbx = s_gby = s_gbz = 0;
+        s_gyro_on = true;
+        return true;
+    } else {
+        reg_w_retry(R_PWR_CTRL, 0x04);                               // ACC only
+        s_gyro_on = false;
+        return true;
+    }
+#else
+    (void)on;
+    return false;
+#endif
+}
+
+bool nucleo_imu_gyro_dps(float *wx, float *wy, float *wz)
+{
+    if (wx) *wx = 0;
+    if (wy) *wy = 0;
+    if (wz) *wz = 0;
+    if (!s_up || !s_gyro_on) return false;
+    uint8_t b[6];
+    if (reg_r(R_GYR_DATA, b, 6) != ESP_OK) return false;
+    const float SCALE = 1.0f / 65.536f;   // +/-500 dps
+    float x = (float)(int16_t)(b[0] | (b[1] << 8)) * SCALE;
+    float y = (float)(int16_t)(b[2] | (b[3] << 8)) * SCALE;
+    float z = (float)(int16_t)(b[4] | (b[5] << 8)) * SCALE;
+    // Track tiny zero-rate bias while stationary (< 3.5 dps)
+    if (fabsf(x - s_gbx) < 3.5f && fabsf(y - s_gby) < 3.5f && fabsf(z - s_gbz) < 3.5f) {
+        s_gbx += (x - s_gbx) * 0.04f;
+        s_gby += (y - s_gby) * 0.04f;
+        s_gbz += (z - s_gbz) * 0.04f;
+    }
+    if (wx) *wx = x - s_gbx;
+    if (wy) *wy = y - s_gby;
+    if (wz) *wz = z - s_gbz;
+    return true;
+}
+
+static bool read_accel_raw(float *ax, float *ay, float *az);
+
+bool nucleo_imu_yaw_rate_dps(float *yaw_dps)
+{
+    if (yaw_dps) *yaw_dps = 0;
+    float wx, wy, wz, ax, ay, az;
+    if (!nucleo_imu_gyro_dps(&wx, &wy, &wz)) return false;
+    // Project angular velocity onto the unit gravity vector -> true horizontal yaw rate at any tilt!
+    if (!s_lpf_seeded) {
+        if (!read_accel_raw(&ax, &ay, &az)) return false;
+        s_fx = ax; s_fy = ay; s_fz = az; s_lpf_seeded = true;
+    }
+    float m = sqrtf(s_fx * s_fx + s_fy * s_fy + s_fz * s_fz);
+    if (m < 1.0f) return false;
+    float rate = -(wx * (s_fx / m) + wy * (s_fy / m) + wz * (s_fz / m));
+    if (fabsf(rate) < 1.2f) rate = 0;   // deadzone kills residual drift
+    if (yaw_dps) *yaw_dps = rate;
+    return true;
+}
 
 static bool read_accel_raw(float *ax, float *ay, float *az)
 {

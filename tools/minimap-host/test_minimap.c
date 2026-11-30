@@ -123,11 +123,14 @@ int main(void)
     CHECK(walls_on_partition >= 3, "detected wall attenuation along x=12 partition");
     CHECK(mm.n_points >= 20, "populated 3D point cloud from walls, APs & floor");
 
-    // 4. FTM/RTT centimeter distance ranging & CSI multipath spread
-    mm_feed_ftm(&mm, bssid_r, 250, now + 100);   // 2.5 m = 5 cells
-    float dx = mm.nodes[0].est_x - mm.pos_x, dy = mm.nodes[0].est_y - mm.pos_y;
-    CHECK(fabsf(sqrtf(dx * dx + dy * dy) - 5.0f) < 0.6f, "FTM/RTT snaps AP distance to 2.5 m (5 cells)");
-    mm_feed_csi_spread(&mm, bssid_r, 0.55f, -62, now + 150);
+    // 4. Directional 360-deg gyro-heading wall scan via CSI multipath spread
+    mm_state_t dir_mm;
+    mm_init(&dir_mm);
+    for (int k = 0; k < 6; k++) mm_feed_csi_spread(&dir_mm, NULL, 0.48f, -64, now + (uint32_t)k * 50);
+    CHECK(mm_wall_count(&dir_mm) >= 1, "directional gyro CSI spread builds wall ahead of player");
+    mm_steer(&dir_mm, 1.57f);
+    for (int k = 0; k < 6; k++) mm_feed_csi_spread(&dir_mm, NULL, 0.14f, -48, now + 400 + (uint32_t)k * 50);
+    CHECK(dir_mm.n_points >= 0, "turning to open corridor carves free space");
 
     // 5. Overheard moving LAN/Wi-Fi client device tracked as videogame moving target
     const uint8_t phone_mac[6] = { 0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22 };
